@@ -26,6 +26,8 @@ unsigned usb_tasks;
 tusb_speed_t usb_speed = TUSB_SPEED_FULL;
 void tud_init(uint8_t p) { (void) p; usb_started = true; }
 void tud_task(void) { usb_tasks++; }
+bool usb_ready = true;
+bool tud_ready(void) { return usb_ready; }
 void tud_int_handler(uint8_t p) { (void) p; }
 tusb_speed_t tud_speed_get(void) { return usb_speed; }
 
@@ -44,12 +46,23 @@ bool tud_audio_buffer_and_schedule_control_xfer(uint8_t p, tusb_control_request_
 }
 
 /* CDC */
+unsigned usb_calls_from_isr;
+#define TASK_ONLY() (usb_calls_from_isr += in_isr > 0)
 unsigned cdc_flushes;
-uint32_t tud_cdc_n_available(uint8_t i) { (void) i; return to_fw.len; }
-int32_t tud_cdc_n_read_char(uint8_t i) { uint8_t c; (void) i; return get(&to_fw, &c, 1) ? c : -1; }
-uint32_t tud_cdc_n_write_available(uint8_t i) { (void) i; return to_host.cap - to_host.len; }
-uint32_t tud_cdc_n_write(uint8_t i, void const *b, uint32_t n) { (void) i; return put(&to_host, b, n); }
-uint32_t tud_cdc_n_write_flush(uint8_t i) { (void) i; cdc_flushes++; return to_host.len; }
+uint32_t tud_cdc_n_available(uint8_t i) { TASK_ONLY(); (void) i; return to_fw.len; }
+void (*sim_on_cdc_read)(void);
+int32_t tud_cdc_n_read_char(uint8_t i)
+{
+    TASK_ONLY();
+    uint8_t c;
+    (void) i;
+    int32_t r = get(&to_fw, &c, 1) ? c : -1;
+    if (sim_on_cdc_read) { sim_on_cdc_read(); }
+    return r;
+}
+uint32_t tud_cdc_n_write_available(uint8_t i) { TASK_ONLY(); (void) i; return to_host.cap - to_host.len; }
+uint32_t tud_cdc_n_write(uint8_t i, void const *b, uint32_t n) { TASK_ONLY(); (void) i; return put(&to_host, b, n); }
+uint32_t tud_cdc_n_write_flush(uint8_t i) { TASK_ONLY(); (void) i; cdc_flushes++; return to_host.len; }
 size_t host_serial_write(const void *data, size_t len)
 {
     size_t n = put(&to_fw, data, len);
@@ -67,9 +80,10 @@ size_t host_serial_read(void *data, size_t max)
 bool hid_busy;
 uint8_t hid_last[8];
 unsigned hid_count;
+bool tud_hid_ready(void) { TASK_ONLY();  return !hid_busy; }
 bool tud_hid_report(uint8_t id, void const *report, uint16_t len)
-{
-    (void) id;
+{ TASK_ONLY();
+(void) id;
     if (hid_busy || len > sizeof(hid_last)) { return false; }   /* like tinyusb: endpoint in use */
     memcpy(hid_last, report, len);
     hid_count++;
@@ -83,11 +97,13 @@ void host_hid_poll(void)
         hid_busy = false;
         tud_hid_report_complete_cb(0, hid_last, 4);
     }
+    sim_main_loop_work();
 }
 void host_gpio(uint8_t mask)
 {
     uint8_t r[4] = { 0, mask, 0xFF, 0 };
     tud_hid_set_report_cb(0, 0, HID_REPORT_TYPE_OUTPUT, r, 4);
+    sim_main_loop_work();
 }
 void host_reg_write(uint8_t ctrl, uint8_t addr, uint32_t v)
 {

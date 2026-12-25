@@ -18,6 +18,7 @@
 #define TU_LOG2(...)            ((void) 0)
 #define TU_U16_LOW(x)           ((uint8_t) ((x) & 0xFF))
 #define TU_U16_HIGH(x)          ((uint8_t) (((x) >> 8) & 0xFF))
+#define TU_ARRAY_SIZE(a)        (sizeof(a) / sizeof((a)[0]))
 #define U16_TO_U8S_LE(x)        TU_U16_LOW(x), TU_U16_HIGH(x)
 /* Same behaviour as the original: leave the function when the condition is false */
 #define TU_3RD(a, b, c, ...)    c
@@ -50,6 +51,7 @@ typedef struct __attribute__((packed)) {
 /* device */
 void tud_init(uint8_t rhport);
 void tud_task(void);
+bool tud_ready(void);
 void tud_int_handler(uint8_t rhport);
 tusb_speed_t tud_speed_get(void);
 bool tud_control_xfer(uint8_t rhport, tusb_control_request_t const *req, void *buffer, uint16_t len);
@@ -68,6 +70,7 @@ uint32_t tud_cdc_n_write_flush(uint8_t itf);
 
 /* HID. Report items are really encoded, so the tests can parse the report descriptor */
 typedef enum { HID_REPORT_TYPE_INVALID, HID_REPORT_TYPE_INPUT, HID_REPORT_TYPE_OUTPUT, HID_REPORT_TYPE_FEATURE } hid_report_type_t;
+bool tud_hid_ready(void);
 bool tud_hid_report(uint8_t report_id, void const *report, uint16_t len);
 enum { HID_ITF_PROTOCOL_NONE = 0, HID_SUBCLASS_BOOT = 1, HID_DESC_TYPE_HID = 0x21, HID_DESC_TYPE_REPORT = 0x22 };
 #define HID_USAGE_PAGE_CONSUMER         0x0C

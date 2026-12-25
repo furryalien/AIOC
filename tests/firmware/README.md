@@ -21,8 +21,8 @@ Each test runs in its own process, starting from power-on state.
 `test_safety.c` guards against changes that could harm the radio or the cable:
 
 1. The radio is never left transmitting (random use, repeatable).
-2. Transmit time is limited. The firmware has no limit yet, so these are known bugs. The 10 minutes
-   in `MAX_KEYED_MINUTES` are a placeholder.
+2. PTT goes off after `IO_PTT_MAX_KEYED_MS` (10 minutes) and when the computer sleeps, resets or
+   disconnects.
 3. PTT1 and serial output, which share a wire on K1 cables, are never on together.
 4. Every pin is set up as in the `approved` table. Check the schematics of **all** board versions
    before changing it.

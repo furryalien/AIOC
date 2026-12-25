@@ -20,14 +20,19 @@
 #define __RESTRICT              __restrict
 #define __NOP()                 ((void) 0)
 #define __DSB()                 ((void) 0)
-#define __DMB()                 ((void) 0)
+#define __DMB()                 sim_barrier()
 #define __ISB()                 ((void) 0)
 #define __CLZ(x)                ((uint8_t) ((x) ? __builtin_clz(x) : 32))
 #define __disable_irq()         sim_irq_disable()
 #define __enable_irq()          sim_irq_enable()
+#define __get_PRIMASK()         sim_get_primask()
+#define __set_PRIMASK(x)        sim_set_primask(x)
 
+void sim_barrier(void);
 void sim_irq_disable(void);
 void sim_irq_enable(void);
+uint32_t sim_get_primask(void);
+void sim_set_primask(uint32_t primask);
 
 #define CMSIS_NVIC_VIRTUAL
 #define CMSIS_NVIC_VIRTUAL_HEADER_FILE "sim_nvic.h"

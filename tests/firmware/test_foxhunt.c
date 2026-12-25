@@ -49,16 +49,17 @@ TEST(every_supported_character)
 {
     for (int c = 32; c < 127; c++) {
         char s[2] = { c, 0 };
-        if (itu(c) && c != '/' && c != '-') {    /* those two: known bugs below */
-            EXPECT(!strcmp(round_trip(s), s), "['%c' was sent as '%s']", c, round_trip(s)); }
+        if (itu(c)) { EXPECT(!strcmp(round_trip(s), s), "['%c' was sent as '%s']", c, round_trip(s)); }
     }
 }
 
 TEST(messages_keep_letters_and_words_apart)
 {
-    static const char *m[] = { "N0CALL", "CQ CQ DE W1AW", "PARIS", "K1ABC 9", "73 A.B" };
-    for (int i = 0; i < 5; i++) { EXPECT(!strcmp(round_trip(m[i]), m[i]), "['%s' was sent as '%s']", m[i], round_trip(m[i])); }
+    static const char *m[] = { "N0CALL", "CQ CQ DE W1AW", "PARIS", "K1ABC-9", "73 A.B", "N0CALL/B", "................" };
+    for (int i = 0; i < 7; i++) { EXPECT(!strcmp(round_trip(m[i]), m[i]), "['%s' was sent as '%s']", m[i], round_trip(m[i])); }
     EXPECT(!strcmp(round_trip("n0call"), "N0CALL"));
+    EXPECT(!strcmp(round_trip("  A   B  "), "A B"));
+    EXPECT(!strcmp(round_trip("A#B # C\xFF"), "AB C"));      /* unsupported ones are left out */
 }
 
 TEST(timing_table_never_overflows)
@@ -144,7 +145,7 @@ TEST(beacon_repeats)
     EXPECT_EQ(sent, 4);
 }
 
-KNOWN_BUG(enabling_the_beacon_without_reboot_does_not_stick, "radio stays keyed: the timer that ends it is not running")
+TEST(enabling_the_beacon_without_reboot_does_not_stick)
 {
     boot();
     host_reg_write(0x01, SETTINGS_REG_FOXHUNT_CTRL, 100 | 20 << 8 | 32768u << 16);
@@ -157,27 +158,27 @@ KNOWN_BUG(enabling_the_beacon_without_reboot_does_not_stick, "radio stays keyed:
     EXPECT(keyed <= 10, "[keyed for %d of 190 seconds]", keyed);
 }
 
-KNOWN_BUG(hyphen_is_sent_as_hyphen, "one dit is missing, so it is sent as an equals sign")
+TEST(hyphen_is_sent_as_hyphen)
 {
     EXPECT(!strcmp(round_trip("-"), "-"));
 }
 
-KNOWN_BUG(slash_does_not_garble_the_rest, "an unsupported character swaps tone and silence")
+TEST(slash_does_not_garble_the_rest)
 {
     EXPECT(!strncmp(round_trip("N0CALL/B"), "N0CALL", 6) && strchr(round_trip("N0CALL/B"), 'B'), "[sent '%s']", round_trip("N0CALL/B"));
 }
 
-KNOWN_BUG(leading_space_does_not_garble, "two pauses in a row swap tone and silence")
+TEST(leading_space_does_not_garble)
 {
     EXPECT(strstr(round_trip(" CQ"), "CQ"), "[sent '%s']", round_trip(" CQ"));
 }
 
-KNOWN_BUG(sixteen_digits_are_sent_completely, "timing table is too short, message is cut off")
+TEST(sixteen_digits_are_sent_completely)
 {
     EXPECT(!strcmp(round_trip("0000000000000000"), "0000000000000000"), "[sent '%s']", round_trip("0000000000000000"));
 }
 
-KNOWN_BUG(slow_beacon_keeps_its_lead_time, "16 bit counter overflows below 9 WPM")
+TEST(slow_beacon_keeps_its_lead_time)
 {
     int lead = 0;
     boot_beacon(1, 5, "E");
@@ -187,10 +188,56 @@ KNOWN_BUG(slow_beacon_keeps_its_lead_time, "16 bit counter overflows below 9 WPM
     EXPECT_NEAR(lead, 10 * 48000 * 1.2 / 5, 10);
 }
 
-KNOWN_MEMORY_BUG(message_end_is_respected, "reads one byte past a full 16 character message")
+TEST(message_end_is_respected)
 {
     char *m = malloc(16);
     uint8_t t[FOXHUNT_MAX_TIMINGS];
     memset(m, 'A', 16);
     Morse_GenerateTimings(m, 16, t, sizeof(t));
+}
+
+TEST(beacon_tone_is_a_clean_sine)
+{
+    double wave[64], sum = 0, err = 0;
+    boot_beacon(1, 1, "T");
+    FoxHunt_Tick();
+    int v = 0, n = 0;
+    while (n < 48000 * 13 && (v = foxhunt_tick() - 32768) == 0) { n++; }
+    REQUIRE(v);
+    wave[0] = 0; wave[1] = v;
+    for (int i = 2; i < 64; i++) { wave[i] = foxhunt_tick() - 32768; }
+    for (int i = 0; i < 64; i++) {
+        double ideal = 32757 / 2. * sin(2 * M_PI * i / 64);
+        sum += ideal * ideal;
+        err += (wave[i] - ideal) * (wave[i] - ideal);
+    }
+    EXPECT(sqrt(err / sum) < 0.001, "[%.2f %% distortion]", 100 * sqrt(err / sum));
+}
+
+TEST(beacon_can_be_switched_off_at_any_time)
+{
+    boot_beacon(1, 60, "E");
+    host_reg_write(0x01, SETTINGS_REG_FOXHUNT_CTRL, 0);
+    for (int i = 0; i < 300; i++) { FoxHunt_Tick(); EXPECT(!ptt1()); }
+}
+
+static unsigned beacon_hooks;
+static void sample_is_due(void) { beacon_hooks++; foxhunt_tick(); }
+static long message_length(void)
+{
+    long n = 0;
+    FoxHunt_Tick();
+    REQUIRE(ptt1());
+    while (ptt1() && n < 48000 * 10) { foxhunt_tick(); n++; }
+    return n;
+}
+TEST(beacon_starts_only_when_it_is_set_up)
+{
+    boot_beacon(1, 60, "E");
+    long first = message_length();
+    REQUIRE(first < 48000 * 10);
+    sim_on_barrier = sample_is_due;         /* an interrupt right before the message starts */
+    long second = message_length();
+    EXPECT_EQ(beacon_hooks, 1);
+    EXPECT_EQ(second, first);               /* the early interrupt has not used up a sample */
 }

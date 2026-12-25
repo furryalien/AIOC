@@ -1,10 +1,10 @@
-#include <io.h>
+#include "io.h"
 #include "usb_audio.h"
 #include "stm32f3xx_hal.h"
 #include "aioc.h"
 #include "tusb.h"
 #include "usb.h"
-#include "cos.h"
+#include "settings.h"
 #include <math.h>
 
 /* The one and only supported sample rate */
@@ -44,6 +44,9 @@ static int16_t microphoneLogVolume[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX + 1] = { [
 static int16_t speakerLogVolume[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX + 1] = { [0 ... CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX] = 0 }; /* in dB */
 static uint16_t microphoneLinVolume[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX + 1] = { [0 ... CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX] = 65535 }; /* 0.16 format */
 static uint16_t speakerLinVolume[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX + 1] = { [0 ... CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX] = 65535 }; /* 0.16 format */
+/* Product of master and channel volume, zero when either is muted. This is what the interrupts use. 0.16 format */
+static volatile uint16_t microphoneVolume = 65535;
+static volatile uint16_t speakerVolume = 65535;
 static uint32_t microphoneSampleFreq = DEFAULT_SAMPLE_RATE; /* Current (requested) sample rate */
 static uint32_t speakerSampleFreq = DEFAULT_SAMPLE_RATE; /* Current (requested) sample rate */
 static uint64_t speakerFeedbackAvg; /* 32.32 format */
@@ -81,6 +84,35 @@ static void TX_Config(usb_audio_txboost_t txBoost);
 static void Timeout_Timers_Init(void);
 
 
+static uint16_t LogToLinVolume(int16_t logVolume)
+{
+    if (logVolume == INT16_MIN) {
+        /* Code for silence */
+        return 0;
+    } else if (logVolume >= 0) {
+        /* We advertise 0 dB as maximum */
+        return 65535;
+    }
+
+    return (uint16_t) (65535 * pow(10, (double) logVolume / 256 / 20) + 0.5); /* 7.8 fixed point, log to linear with rounding */
+}
+
+static uint16_t TotalVolume(const bool * mute, const uint16_t * linVolume)
+{
+    return (mute[0] || mute[1]) ? 0 : (uint16_t) (((uint32_t) linVolume[0] * linVolume[1] + 32767) / 65535);
+}
+
+static bool SampleRateSupported(uint32_t sampleRate)
+{
+    for (uint8_t i=0; i<SAMPLERATE_COUNT; i++) {
+        if ((uint32_t) sampleFreqRng.subrange[i].bMin == sampleRate) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 //--------------------------------------------------------------------+
 // Application Callback API Implementations
 //--------------------------------------------------------------------+
@@ -103,6 +135,9 @@ bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const * 
 
   if ( entityID == AUDIO_CTRL_ID_MIC_FUNIT )
   {
+    /* The channel number comes from the host */
+    TU_VERIFY(channelNum < TU_ARRAY_SIZE(microphoneMute));
+
     switch ( ctrlSel )
     {
       case AUDIO_FU_CTRL_MUTE:
@@ -110,6 +145,7 @@ bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const * 
         TU_VERIFY(p_request->wLength == sizeof(audio_control_cur_1_t));
 
         microphoneMute[channelNum] = ((audio_control_cur_1_t*) pBuff)->bCur;
+        microphoneVolume = TotalVolume(microphoneMute, microphoneLinVolume);
 
         /* Update debug register */
         settingsRegMap[SETTINGS_REG_INFO_AUDIO0] =  (settingsRegMap[SETTINGS_REG_INFO_AUDIO0] & ~(SETTINGS_REG_INFO_AUDIO0_RECMUTE0_MASK | SETTINGS_REG_INFO_AUDIO0_RECMUTE1_MASK)) \
@@ -124,9 +160,8 @@ bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const * 
         TU_VERIFY(p_request->wLength == sizeof(audio_control_cur_2_t));
 
         microphoneLogVolume[channelNum] = ((audio_control_cur_2_t*) pBuff)->bCur;
-        double logVolume = microphoneLogVolume[channelNum] / 256; /* format is 7.8 fixed point */
-        microphoneLinVolume[channelNum] = (microphoneLogVolume[channelNum] != 0x8000) ?
-                (uint16_t) (65535 * pow(10, logVolume/20) + 0.5) : 0; /* log to linear with rounding */
+        microphoneLinVolume[channelNum] = LogToLinVolume(microphoneLogVolume[channelNum]);
+        microphoneVolume = TotalVolume(microphoneMute, microphoneLinVolume);
 
         settingsRegMap[SETTINGS_REG_INFO_AUDIO3] = ((((uint32_t) microphoneLinVolume[0]) << SETTINGS_REG_INFO_AUDIO3_RECVOL0_OFFS) & SETTINGS_REG_INFO_AUDIO3_RECVOL0_MASK) \
                                                | ((((uint32_t) microphoneLinVolume[1]) << SETTINGS_REG_INFO_AUDIO3_RECVOL1_OFFS) & SETTINGS_REG_INFO_AUDIO3_RECVOL1_MASK);
@@ -143,6 +178,9 @@ bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const * 
 
   if ( entityID == AUDIO_CTRL_ID_SPK_FUNIT )
   {
+    /* The channel number comes from the host */
+    TU_VERIFY(channelNum < TU_ARRAY_SIZE(speakerMute));
+
     switch ( ctrlSel )
     {
       case AUDIO_FU_CTRL_MUTE:
@@ -150,6 +188,7 @@ bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const * 
         TU_VERIFY(p_request->wLength == sizeof(audio_control_cur_1_t));
 
         speakerMute[channelNum] = ((audio_control_cur_1_t*) pBuff)->bCur;
+        speakerVolume = TotalVolume(speakerMute, speakerLinVolume);
 
         /* Update debug register */
         settingsRegMap[SETTINGS_REG_INFO_AUDIO0] =  (settingsRegMap[SETTINGS_REG_INFO_AUDIO0] & ~(SETTINGS_REG_INFO_AUDIO0_PLAYMUTE0_MASK | SETTINGS_REG_INFO_AUDIO0_PLAYMUTE1_MASK)) \
@@ -165,9 +204,8 @@ bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const * 
         TU_VERIFY(p_request->wLength == sizeof(audio_control_cur_2_t));
 
         speakerLogVolume[channelNum] = ((audio_control_cur_2_t*) pBuff)->bCur;
-        double logVolume = (double) speakerLogVolume[channelNum] / 256; /* format is 7.8 fixed point */
-        speakerLinVolume[channelNum] = (speakerLogVolume[channelNum] != 0x8000) ?
-                (uint16_t) (65535 * pow(10, logVolume/20) + 0.5) : 0; /* log to linear with rounding */
+        speakerLinVolume[channelNum] = LogToLinVolume(speakerLogVolume[channelNum]);
+        speakerVolume = TotalVolume(speakerMute, speakerLinVolume);
 
         /* Update debug register */
         settingsRegMap[SETTINGS_REG_INFO_AUDIO9] = ((((uint32_t) speakerLinVolume[0]) << SETTINGS_REG_INFO_AUDIO9_PLAYVOL0_OFFS) & SETTINGS_REG_INFO_AUDIO9_PLAYVOL0_MASK) \
@@ -194,6 +232,7 @@ bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const * 
         {
           case AUDIO_CS_REQ_CUR:
             TU_VERIFY(p_request->wLength == sizeof(audio_control_cur_4_t));
+            TU_VERIFY(SampleRateSupported(((audio_control_cur_4_t*) pBuff)->bCur));
             microphoneSampleFreq = ((audio_control_cur_4_t*) pBuff)->bCur;
             TU_LOG2("    Set Mic. Sample Freq: %lu\r\n", microphoneSampleFreq);
 
@@ -228,6 +267,7 @@ bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const * 
         {
           case AUDIO_CS_REQ_CUR:
             TU_VERIFY(p_request->wLength == sizeof(audio_control_cur_4_t));
+            TU_VERIFY(SampleRateSupported(((audio_control_cur_4_t*) pBuff)->bCur));
             speakerSampleFreq = ((audio_control_cur_4_t*) pBuff)->bCur;
             TU_LOG2("    Set Spk. Sample Freq: %lu\r\n", speakerSampleFreq);
 
@@ -326,6 +366,9 @@ bool tud_audio_get_req_entity_cb(uint8_t rhport, tusb_control_request_t const * 
 
   if (entityID == AUDIO_CTRL_ID_SPK_FUNIT)
   {
+    /* The channel number comes from the host */
+    TU_VERIFY(channelNum < TU_ARRAY_SIZE(speakerMute));
+
       switch ( ctrlSel )
       {
         case AUDIO_FU_CTRL_MUTE:
@@ -380,6 +423,9 @@ bool tud_audio_get_req_entity_cb(uint8_t rhport, tusb_control_request_t const * 
   // Feature unit
   if (entityID == AUDIO_CTRL_ID_MIC_FUNIT)
   {
+    /* The channel number comes from the host */
+    TU_VERIFY(channelNum < TU_ARRAY_SIZE(microphoneMute));
+
     switch ( ctrlSel )
     {
       case AUDIO_FU_CTRL_MUTE:
@@ -549,7 +595,7 @@ bool tud_audio_rx_done_post_read_cb(uint8_t rhport, uint16_t n_bytes_received, u
     /* Calculate min/max/average statistics of buffer fill level */
     if ( (count - n_bytes_received) < speakerBufferLvlMin) speakerBufferLvlMin = count - n_bytes_received;
     if ( count > speakerBufferLvlMax) speakerBufferLvlMax = count;
-    speakerBufferLvlAvg = ((uint64_t) speakerBufferLvlAvg * (65536 - SPEAKER_BUFFERLVL_AVG) + ((uint64_t) count << 16) * SPEAKER_BUFFERLVL_AVG) / 65536.0;
+    speakerBufferLvlAvg = ((uint64_t) speakerBufferLvlAvg * (65536 - SPEAKER_BUFFERLVL_AVG) + ((uint64_t) count << 16) * SPEAKER_BUFFERLVL_AVG) / 65536;
 
     if (speakerState == STATE_START) {
         if (count >= SPEAKER_BUFFERLVL_TARGET) {
@@ -564,7 +610,7 @@ bool tud_audio_rx_done_post_read_cb(uint8_t rhport, uint16_t n_bytes_received, u
         }
 
         /* Initialize/override min/max/avg during startup buffering */
-        speakerBufferLvlAvg = count;
+        speakerBufferLvlAvg = (uint32_t) count << 16;
         speakerBufferLvlMin = count;
         speakerBufferLvlMax = count;
     }
@@ -645,6 +691,9 @@ bool tud_audio_set_itf_close_EP_cb(uint8_t rhport, tusb_control_request_t const 
         NVIC_DisableIRQ(TIM6_DAC1_IRQn);
         speakerState = STATE_OFF;
 
+        /* Go back to VDD/2 instead of holding the last sample */
+        DAC1->DHR12L1 = 32768;
+
         /* Update debug register */
         settingsRegMap[SETTINGS_REG_INFO_AUDIO0] = (settingsRegMap[SETTINGS_REG_INFO_AUDIO0] & ~SETTINGS_REG_INFO_AUDIO0_PLAYSTATE_MASK)
                                                | (((uint32_t) SETTINGS_REG_INFO_AUDIO0_PLAYSTATE_OFF_ENUM) << SETTINGS_REG_INFO_AUDIO0_PLAYSTATE_OFFS);
@@ -716,7 +765,7 @@ TU_ATTR_FAST_FUNC void tud_audio_feedback_interval_isr(uint8_t func_id, uint32_t
     /* Handle min/max/avg statistics */
     if (feedback < speakerFeedbackMin) speakerFeedbackMin = feedback;
     if (feedback > speakerFeedbackMax) speakerFeedbackMax = feedback;
-    speakerFeedbackAvg = (speakerFeedbackAvg * (65536 - SPEAKER_FEEDBACK_AVG) + ((uint64_t) feedback << 16) * SPEAKER_FEEDBACK_AVG) / 65536.0;
+    speakerFeedbackAvg = (speakerFeedbackAvg * (65536 - SPEAKER_FEEDBACK_AVG) + ((uint64_t) feedback << 16) * SPEAKER_FEEDBACK_AVG) / 65536;
 
     if (speakerState == STATE_START) {
         /* Initialize/overwrite min/max/avg during start */
@@ -750,13 +799,13 @@ void ADC1_2_IRQHandler (void)
         /* Automatic COS */
         uint16_t cosThreshold = (settingsRegMap[SETTINGS_REG_VCOS_LVLCTRL] & SETTINGS_REG_VCOS_LVLCTRL_THRSHLD_MASK) >> SETTINGS_REG_VCOS_LVLCTRL_THRSHLD_OFFS;
 
-        if (!microphoneMute[1] && ( (sample > cosThreshold) || (sample < -cosThreshold) )) {
+        if ((microphoneVolume > 0) && ( (sample > cosThreshold) || (sample < -cosThreshold) )) {
             /* Reset timeout and make sure timer is enabled */
             TIM17->EGR = TIM_EGR_UG; /* Generate an update event in the timer */
         }
 
         /* Get volume */
-        uint16_t volume = !microphoneMute[1] ? microphoneLinVolume[1] : 0;
+        uint16_t volume = microphoneVolume;
 
         /* Scale with 16-bit unsigned volume and round */
         sample = (int16_t) (((int32_t) sample * volume + (sample > 0 ? 32768 : -32768)) / 65536);
@@ -778,13 +827,13 @@ void TIM6_DAC_IRQHandler(void)
         /* Automatic PTT */
         uint16_t pttThreshold = (settingsRegMap[SETTINGS_REG_VPTT_LVLCTRL] & SETTINGS_REG_VPTT_LVLCTRL_THRSHLD_MASK) >> SETTINGS_REG_VPTT_LVLCTRL_THRSHLD_OFFS;
 
-        if (!speakerMute[1] && ( (sample > pttThreshold) || (sample < -pttThreshold) )) {
+        if ((speakerVolume > 0) && ( (sample > pttThreshold) || (sample < -pttThreshold) )) {
             /* Reset timeout and make sure timer is enabled */
             TIM16->EGR = TIM_EGR_UG; /* Generate an update event in the timer */
         }
 
         /* Get volume */
-        uint16_t volume = !speakerMute[1] ? speakerLinVolume[1] : 0;
+        uint16_t volume = speakerVolume;
 
         /* Scale with 16-bit unsigned volume and round */
         sample = (int16_t) (((int32_t) sample * volume + (sample > 0 ? 32768 : -32768)) / 65536);
@@ -807,28 +856,20 @@ void TIM16_IRQHandler(void)
             TIM16->CR1 = cr | TIM_CR1_CEN;
 
             /* Update debug register */
-            settingsRegMap[SETTINGS_REG_INFO_AUDIO0] |= SETTINGS_REG_INFO_AIOC0_VPTTSTATE_MASK;
+            Settings_InfoUpdate(SETTINGS_REG_INFO_AIOC0, 0, SETTINGS_REG_INFO_AIOC0_VPTTSTATE_MASK);
 
             /* Assert enabled PTTs */
-            uint8_t pttMask = IO_PTT_MASK_NONE;
-            pttMask |= settingsRegMap[SETTINGS_REG_AIOC_IOMUX0] & SETTINGS_REG_AIOC_IOMUX0_OUT1SRC_VPTT_MASK ? IO_PTT_MASK_PTT1 : 0;
-            pttMask |= settingsRegMap[SETTINGS_REG_AIOC_IOMUX1] & SETTINGS_REG_AIOC_IOMUX1_OUT2SRC_VPTT_MASK ? IO_PTT_MASK_PTT2 : 0;
-
-            IO_PTTAssert(pttMask);
+            IO_PTTRequest(IO_PTT_SRC_VPTT, IO_PTTRoute(SETTINGS_REG_AIOC_IOMUX0_OUT1SRC_VPTT_MASK));
         }
     } else if (flags & TIM_SR_CC1IF) {
         /* The idle timeout (without any action on the DAC) was reached. Disable timer and deassert PTT */
         TIM16->CR1 &= ~TIM_CR1_CEN;
 
         /* Update debug register */
-        settingsRegMap[SETTINGS_REG_INFO_AUDIO0] &= ~SETTINGS_REG_INFO_AIOC0_VPTTSTATE_MASK;
+        Settings_InfoUpdate(SETTINGS_REG_INFO_AIOC0, SETTINGS_REG_INFO_AIOC0_VPTTSTATE_MASK, 0);
 
-        /* Deassert enabled PTTs */
-        uint8_t pttMask = IO_PTT_MASK_NONE;
-        pttMask |= settingsRegMap[SETTINGS_REG_AIOC_IOMUX0] & SETTINGS_REG_AIOC_IOMUX0_OUT1SRC_VPTT_MASK ? IO_PTT_MASK_PTT1 : 0;
-        pttMask |= settingsRegMap[SETTINGS_REG_AIOC_IOMUX1] & SETTINGS_REG_AIOC_IOMUX1_OUT2SRC_VPTT_MASK ? IO_PTT_MASK_PTT2 : 0;
-
-        IO_PTTDeassert(pttMask);
+        /* Deassert PTTs, also if the settings were changed in the meantime */
+        IO_PTTRequest(IO_PTT_SRC_VPTT, IO_PTT_MASK_NONE);
     }
 
     TIM16->SR = ~flags;
@@ -847,20 +888,20 @@ void TIM17_IRQHandler(void)
             TIM17->CR1 = cr | TIM_CR1_CEN;
 
             /* Update debug register */
-            settingsRegMap[SETTINGS_REG_INFO_AUDIO0] |= SETTINGS_REG_INFO_AIOC0_VCOSSTATE_MASK;
+            Settings_InfoUpdate(SETTINGS_REG_INFO_AIOC0, 0, SETTINGS_REG_INFO_AIOC0_VCOSSTATE_MASK);
 
             /* Set COS state */
-            COS_VirtualSetState(0x01);
+            IO_InputUpdate(IO_INPUT_VCOS, true);
         }
     } else if (flags & TIM_SR_CC1IF) {
         /* The idle timeout (without any action on the ADC) was reached. Disable timer and notify host */
         TIM17->CR1 &= ~TIM_CR1_CEN;
 
         /* Update debug register */
-        settingsRegMap[SETTINGS_REG_INFO_AUDIO0] &= ~SETTINGS_REG_INFO_AIOC0_VCOSSTATE_MASK;
+        Settings_InfoUpdate(SETTINGS_REG_INFO_AIOC0, SETTINGS_REG_INFO_AIOC0_VCOSSTATE_MASK, 0);
 
         /* Set COS state */
-        COS_VirtualSetState(0x00);
+        IO_InputUpdate(IO_INPUT_VCOS, false);
     }
 
     TIM17->SR = ~flags;
@@ -1101,25 +1142,36 @@ static void TX_Config(usb_audio_txboost_t txBoost)
     }
 }
 
+static void Timeout_Timer_Config(TIM_TypeDef * timer, uint32_t prescaler, uint32_t timeout)
+{
+    uint32_t primask = AIOC_EnterCritical();
+
+    /* Keep the timer running, if a PTT or COS is currently active. It has to end that later. */
+    uint32_t running = timer->CR1 & TIM_CR1_CEN;
+
+    timer->CR1 = TIM_CLOCKDIVISION_DIV1 | TIM_COUNTERMODE_UP | running;
+    timer->PSC = prescaler - 1;
+    timer->CCR1 = timeout - 1;
+    timer->DIER = TIM_DIER_UIE | TIM_DIER_CC1IE;
+
+    if (running) {
+        /* The counter might be past the new timeout already, start over */
+        timer->EGR = TIM_EGR_UG;
+    }
+
+    AIOC_ExitCritical(primask);
+}
+
 static void Timeout_Timers_Init(void)
 {
     uint32_t timerFreq = (HAL_RCC_GetHCLKFreq() == HAL_RCC_GetPCLK2Freq()) ? HAL_RCC_GetPCLK2Freq() : 2 * HAL_RCC_GetPCLK2Freq();
-    uint32_t pttTimeout = (settingsRegMap[SETTINGS_REG_VPTT_TIMCTRL] & SETTINGS_REG_VPTT_TIMCTRL_TIMEOUT_MASK) >> SETTINGS_REG_VPTT_TIMCTRL_TIMEOUT_OFFS;
-    uint32_t cosTimeout = (settingsRegMap[SETTINGS_REG_VCOS_TIMCTRL] & SETTINGS_REG_VCOS_TIMCTRL_TIMEOUT_MASK) >> SETTINGS_REG_VCOS_TIMCTRL_TIMEOUT_OFFS;
 
     __HAL_RCC_TIM16_CLK_ENABLE();
     __HAL_RCC_TIM17_CLK_ENABLE();
 
-   /* TIM16 and TIM17 are timeout-counters for PTT and COS */
-   TIM16->CR1 = TIM_CLOCKDIVISION_DIV1 | TIM_COUNTERMODE_UP;
-   TIM16->PSC = timerFreq / 16000 - 1; /* 16 kHz counter */
-   TIM16->CCR1 = pttTimeout - 1;
-   TIM16->DIER = TIM_DIER_UIE | TIM_DIER_CC1IE;
-
-   TIM17->CR1 = TIM_CLOCKDIVISION_DIV1 | TIM_COUNTERMODE_UP;
-   TIM17->PSC = timerFreq / 16000 - 1; /* 16 kHz counter */
-   TIM17->CCR1 = cosTimeout - 1;
-   TIM17->DIER = TIM_DIER_UIE | TIM_DIER_CC1IE;
+   /* TIM16 and TIM17 are timeout-counters for PTT and COS, counting at 16 kHz */
+   Timeout_Timer_Config(TIM16, timerFreq / 16000, SETTINGS_GET(SETTINGS_REG_VPTT_TIMCTRL, TIMEOUT));
+   Timeout_Timer_Config(TIM17, timerFreq / 16000, SETTINGS_GET(SETTINGS_REG_VCOS_TIMCTRL, TIMEOUT));
 
    NVIC_SetPriority(TIM16_IRQn, AIOC_IRQ_PRIO_AUDIO);
    NVIC_EnableIRQ(TIM16_IRQn);
@@ -1137,23 +1189,4 @@ void USB_AudioInit(void)
     DAC_Init();
 
     Timeout_Timers_Init();
-}
-
-void USB_AudioGetSpeakerFeedbackStats(usb_audio_fbstats_t * status)
-{
-    *status = (usb_audio_fbstats_t) {
-        .feedbackMin = speakerFeedbackMin,
-        .feedbackMax = speakerFeedbackMax,
-        .feedbackAvg = (uint32_t) (speakerFeedbackAvg >> 16)
-    };
-}
-
-void USB_AudioGetSpeakerBufferStats(usb_audio_bufstats_t * status)
-{
-    *status = (usb_audio_bufstats_t) {
-        .bufLevelMin = speakerBufferLvlMin,
-        .bufLevelMax =  speakerBufferLvlMax,
-        .bufLevelAvg = (uint16_t) (speakerBufferLvlAvg >> 16)
-    };
-
 }

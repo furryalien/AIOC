@@ -1,28 +1,32 @@
 #include "io.h"
 #include "fox_hunt.h"
 #include "morse.h"
+#include <stdbool.h>
 
 #define FOXHUNT_SAMPLERATE      48000
 #define FOXHUNT_CARRIERLUT_SIZE (sizeof(carrierLUT)/sizeof(*carrierLUT))
 
-static uint8_t isIdentifying = 0;
-static uint8_t secondsPassed = 0;
-static uint8_t isKeying = 0;
-static uint16_t remainingCycles;
-static uint8_t timingsLength;
-static uint8_t timingsIndex = 0;
+static bool isEnabled = false;
+static volatile bool isIdentifying = false;
+static uint32_t secondsPassed = 0;
+static bool isKeying = false;
+static uint32_t cyclesPerUnit; /* Samples per morse unit (dit) */
+static uint32_t remainingCycles;
+static uint16_t timingsLength;
+static uint16_t timingsIndex = 0;
 static uint8_t timingsLUT[FOXHUNT_MAX_TIMINGS];
 static uint8_t sampleIndex = 0;
 
-/* 750 Hz sine wave at 48000 Hz sample rate and 16 bits/sample */
-static int16_t carrierLUT[] = {
-        0,  3252,  6482,  9658, 12728, 15671, 18458, 21062, 23457, 25618,
-    27525, 29158, 30502, 31542, 32269, 32675, 32757, 32513, 31945, 31061,
-    29867, 28377, 26605, 24568, 22287, 19785, 17086, 14217, 11207,  8085,
-     4883,  2173,   -434, -3884, -6886, -10108, -13118, -15987, -18686, -21188,
-   -24569, -26606, -28378, -29868, -31062, -31946, -32514, -32758, -32676, -32270,
-   -31543, -30503, -29159, -27526, -25619, -23458, -21063, -18459, -15672, -12729,
-    -9659, -6483, -3253,     -1
+/* One period of a sine wave, 750 Hz at 48000 Hz sample rate and 16 bits/sample */
+static const int16_t carrierLUT[] = {
+         0,   3211,   6391,   9509,  12536,  15442,  18199,  20781,
+     23163,  25322,  27236,  28889,  30264,  31346,  32128,  32599,
+     32757,  32599,  32128,  31346,  30264,  28889,  27236,  25322,
+     23163,  20781,  18199,  15442,  12536,   9509,   6391,   3211,
+         0,  -3211,  -6391,  -9509, -12536, -15442, -18199, -20781,
+    -23163, -25322, -27236, -28889, -30264, -31346, -32128, -32599,
+    -32757, -32599, -32128, -31346, -30264, -28889, -27236, -25322,
+    -23163, -20781, -18199, -15442, -12536,  -9509,  -6391,  -3211
 };
 
 static void Timer_DAC_Init(void)
@@ -85,7 +89,14 @@ void FoxHunt_Init(void) {
 
 	timingsLength = Morse_GenerateTimings(messageBuffer, FOXHUNT_MAX_CHARS, timingsLUT, FOXHUNT_MAX_TIMINGS);
 
-	if (SETTINGS_GET(SETTINGS_REG_FOXHUNT_CTRL, INTERVAL) != 0) {
+	uint32_t wpm = SETTINGS_GET(SETTINGS_REG_FOXHUNT_CTRL, WPM);
+	cyclesPerUnit = (uint32_t) (MORSE_UNIT_LENGTH * FOXHUNT_SAMPLERATE) / (wpm > 0 ? wpm : 1);
+
+	isIdentifying = false;
+	secondsPassed = 0;
+	isEnabled = SETTINGS_GET(SETTINGS_REG_FOXHUNT_CTRL, INTERVAL) != 0;
+
+	if (isEnabled) {
         /* Set up the DAC and timer. Note, this needs to happen after the "regular" USB Audio Subsystem Init,
          * to overwrite their DAC configuration for our purpose here. */
         Timer_DAC_Init();
@@ -97,19 +108,25 @@ void FoxHunt_Init(void) {
 }
 
 void FoxHunt_Tick(void) {
+    uint32_t interval = SETTINGS_GET(SETTINGS_REG_FOXHUNT_CTRL, INTERVAL);
+
+    /* Enabling the beacon, its message and its speed take effect after a reboot. Without the timer started by
+     * FoxHunt_Init, nothing would end the transmission. Disabling works at any time. */
+    if (!isEnabled || (interval == 0)) {
+        return;
+    }
+
     secondsPassed++;
 
-	if ((SETTINGS_GET(SETTINGS_REG_FOXHUNT_CTRL, INTERVAL) != 0) &&
-		(secondsPassed >= SETTINGS_GET(SETTINGS_REG_FOXHUNT_CTRL, INTERVAL)) &&
-		(isIdentifying == 0)) {
-
+	if ((secondsPassed >= interval) && !isIdentifying) {
 		secondsPassed = 0;
-		IO_PTTAssert(IO_PTT_MASK_PTT1);
+		IO_PTTRequest(IO_PTT_SRC_FOXHUNT, IO_PTT_MASK_PTT1);
 
-		isIdentifying = 1;
 		timingsIndex = 0;
-		remainingCycles = timingsLUT[timingsIndex] * ((uint32_t) (MORSE_UNIT_LENGTH * FOXHUNT_SAMPLERATE) / SETTINGS_GET(SETTINGS_REG_FOXHUNT_CTRL, WPM));
-		isKeying = 0;
+		remainingCycles = timingsLUT[timingsIndex] * cyclesPerUnit;
+		isKeying = false;
+		__DMB(); /* Keeps the compiler from moving the writes above past the next one */
+		isIdentifying = true; /* Last, because the interrupt uses the others from now on */
 	}
 }
 
@@ -136,15 +153,15 @@ void TIM15_IRQHandler(void)
             remainingCycles--;
             if (remainingCycles == 0) {
                 timingsIndex++;
-                if (timingsIndex == timingsLength) {
+                if (timingsIndex >= timingsLength) {
                     /* All done IDing */
-                    isIdentifying = 0;
-                    IO_PTTDeassert(IO_PTT_MASK_PTT1);
+                    isIdentifying = false;
+                    IO_PTTRequest(IO_PTT_SRC_FOXHUNT, IO_PTT_MASK_NONE);
                 } else {
                     /* Move on to the next timing */
-                    remainingCycles = timingsLUT[timingsIndex] * ((uint32_t) (MORSE_UNIT_LENGTH * FOXHUNT_SAMPLERATE) / SETTINGS_GET(SETTINGS_REG_FOXHUNT_CTRL, WPM));
+                    remainingCycles = timingsLUT[timingsIndex] * cyclesPerUnit;
                     /* if we were silent start making noise, if we were making noise be silent */
-                    isKeying = isKeying == 0 ? 1 : 0;
+                    isKeying = !isKeying;
                 }
             }
         }

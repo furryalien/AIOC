@@ -1,4 +1,5 @@
 #include "test.h"
+#include "usb_serial.h"
 
 void USART1_IRQHandler(void);
 
@@ -149,28 +150,35 @@ TEST(sending_data_releases_ptt_and_blocks_it_until_done)
     EXPECT(ptt1());
 }
 
-KNOWN_BUG(seven_data_bits_do_not_hang, "interrupts stay off, cable is dead until replugged")
+TEST(seven_data_bits_do_not_hang)
 {
     boot();
     line(9600, 7, 0, 0);
     EXPECT(sim_irqs_on());
 }
 
-KNOWN_BUG(mark_parity_does_not_hang, "interrupts stay off, cable is dead until replugged")
+TEST(mark_parity_does_not_hang)
 {
     boot();
     line(9600, 8, 3, 0);
     EXPECT(sim_irqs_on());
 }
 
-KNOWN_BUG(low_baud_rates_are_accurate, "divider overflows 16 bits below about 1100 baud")
+TEST(low_baud_rates_are_accurate)
 {
     boot();
-    line(300, 8, 0, 0);
-    EXPECT_NEAR(CORE_HZ / (double) (USART1->BRR & 0xFFFF), 300, 3);
+    static const uint32_t bauds[] = { 150, 300, 600, 1000, 1100, 1200 };
+    for (int i = 0; i < 6; i++) {
+        line(bauds[i], 8, 0, 0);
+        double clock = (RCC->CFGR3 & RCC_CFGR3_USART1SW) == RCC_CFGR3_USART1SW_HSI ? 8e6 : CORE_HZ;
+        REQUIRE(USART1->BRR <= 0xFFFF);
+        EXPECT_NEAR(clock / USART1->BRR, bauds[i], bauds[i] * 0.01);
+    }
+    line(115200, 8, 0, 0);                      /* and back to the accurate clock */
+    EXPECT((RCC->CFGR3 & RCC_CFGR3_USART1SW) == RCC_CFGR3_USART1SW_SYSCLK);
 }
 
-KNOWN_BUG(ptt2_release_during_data_is_not_lost, "serial PTT changes are dropped while data is sent")
+TEST(ptt2_release_during_data_is_not_lost)
 {
     uint8_t got[16];
     boot();
@@ -184,15 +192,105 @@ KNOWN_BUG(ptt2_release_during_data_is_not_lost, "serial PTT changes are dropped 
     EXPECT(!ptt2());
 }
 
-KNOWN_BUG(receiver_recovers_after_usb_reset, "a receiver paused by a full buffer is never switched on again")
+TEST(receiver_recovers_after_usb_reset)
 {
     uint8_t data[1000] = { 0 }, got[1000];
     boot();
-    uart_radio_sends(data, 513);
+    uart_radio_sends(data, 1000);
     REQUIRE(!(USART1->CR1 & USART_CR1_RXNEIE));
     host_usb_reset();
     line(9600, 8, 0, 0);
     tud_cdc_line_state_cb(0, true, true);
     uart_radio_sends(data, 100);
     EXPECT(host_serial_read(got, sizeof(got)) >= 100);
+}
+
+TEST(unsupported_line_settings_change_nothing)
+{
+    boot();
+    line(19200, 8, 2, 2);
+    uint32_t cr1 = USART1->CR1, cr2 = USART1->CR2, brr = USART1->BRR;
+    static const cdc_line_coding_t bad[] = {
+        { 9600, 0, 0, 5 }, { 9600, 0, 0, 7 }, { 9600, 0, 0, 16 }, { 9600, 0, 3, 8 }, { 9600, 0, 4, 8 },
+        { 9600, 3, 0, 8 }, { 0, 0, 0, 8 }, { 50, 0, 0, 8 }, { 10000000, 0, 0, 8 }, { 0xFFFFFFFF, 0, 0, 8 },
+    };
+    for (int i = 0; i < 10; i++) {
+        tud_cdc_line_coding_cb(0, &bad[i]);
+        EXPECT(sim_irqs_on(), "[%d]", i);
+        EXPECT(USART1->CR1 == cr1 && USART1->CR2 == cr2 && USART1->BRR == brr, "[%d]", i);
+    }
+}
+
+TEST(old_data_is_dropped_on_usb_reset)
+{
+    uint8_t data[800] = { 0 }, got[800];
+    boot();
+    uart_radio_sends(data, 600);
+    host_serial_write("old", 3);
+    host_usb_reset();
+    EXPECT_EQ(host_serial_read(got, sizeof(got)), 0);
+    EXPECT_EQ(uart_radio_receives(got, sizeof(got)), 0);
+    EXPECT(!(USART1->CR1 & USART_CR1_TE));
+}
+
+/* ---- interrupts in the middle of the main loop's work ---- */
+
+static unsigned hooks, next_byte;
+static void radio_byte_arrives(void) { hooks++; uart_rx_interrupt('r'); }
+TEST(radio_data_does_not_swallow_a_command)
+{
+    uint8_t got[64];
+    boot();
+    REQUIRE(!(USART1->CR1 & USART_CR1_TE));
+    sim_on_cdc_read = radio_byte_arrives;   /* while the command is copied, transmitter still off */
+    host_serial_write("hello", 5);
+    sim_on_cdc_read = NULL;
+    EXPECT_EQ(hooks, 5);
+    EXPECT_EQ(uart_tx_lost, 0);
+    size_t n = uart_radio_receives(got, sizeof(got));
+    EXPECT(n == 5 && !memcmp(got, "hello", 5), "[radio got %d bytes: %.*s]", (int) n, (int) n, got);
+    USB_SerialTask();
+    n = host_serial_read(got, sizeof(got));
+    EXPECT(n == 5 && !memcmp(got, "rrrrr", 5));
+}
+
+static void byte_was_sent(void) { hooks++; uart_tx_interrupt(); }
+TEST(no_byte_is_sent_before_it_is_stored)
+{
+    uint8_t data[100], got[200];
+    for (int i = 0; i < 100; i++) { data[i] = i + 1; }
+    boot();
+    host_serial_write(data, 1);
+    uart_tx_interrupt();                    /* the buffer is empty now, transmitter still on */
+    REQUIRE(USART1->CR1 & USART_CR1_TE);
+    sim_on_barrier = byte_was_sent;
+    host_serial_write(data + 1, 99);
+    sim_on_barrier = NULL;
+    EXPECT_EQ(hooks, 99);                   /* one barrier for each byte */
+    size_t n = uart_radio_receives(got, sizeof(got));
+    EXPECT(n == 100 && !memcmp(got, data, 100), "[%d bytes]", (int) n);
+}
+
+static uint8_t pattern(unsigned i) { return i * 7 + i / 256; }  /* differs one buffer size later */
+static void more_from_radio(void)
+{
+    hooks++;
+    if (next_byte < 400 && uart_rx_interrupt(pattern(next_byte))) { next_byte++; }
+}
+TEST(received_data_is_not_overwritten_while_read)
+{
+    uint8_t got[512];
+    boot();
+    for (int round = 0; round < 4; round++) {
+        /* One place left. The first interrupt takes it, the next one finds the buffer full */
+        for (int i = 0; i < 255 && next_byte < 400; i++) { REQUIRE(uart_rx_interrupt(pattern(next_byte))); next_byte++; }
+        sim_on_barrier = more_from_radio;
+        USB_SerialTask();
+        sim_on_barrier = NULL;
+    }
+    EXPECT_EQ(next_byte, 400);
+    EXPECT_EQ(hooks, 2 * 400);              /* before and after reading each byte */
+    size_t n = host_serial_read(got, sizeof(got));
+    EXPECT_EQ(n, 400);
+    for (unsigned i = 0; i < n; i++) { EXPECT(got[i] == pattern(i), "[byte %u]", i); }
 }

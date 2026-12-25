@@ -9,6 +9,7 @@
 #include <string.h>
 #include "sim/sim.h"
 #include "io.h"
+#include "led.h"
 #include "settings.h"
 
 typedef enum { NORMAL, BUG, MEMORY_BUG } kind_t;

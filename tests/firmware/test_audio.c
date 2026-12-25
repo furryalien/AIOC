@@ -218,19 +218,29 @@ TEST(unknown_audio_requests_are_refused)
     EXPECT(!host_audio_get(0x55, AUDIO_FU_CTRL_MUTE, 1, AUDIO_CS_REQ_CUR));
 }
 
-KNOWN_MEMORY_BUG(channel_number_is_checked_on_write, "host can overwrite memory past the volume tables")
+TEST(channel_number_is_checked_on_write)
 {
     boot();
-    host_audio_set(AUDIO_CTRL_ID_SPK_FUNIT, AUDIO_FU_CTRL_VOLUME, 255, 0, 2);
+    for (int ch = 2; ch < 256; ch++) {
+        EXPECT(!host_audio_set(AUDIO_CTRL_ID_SPK_FUNIT, AUDIO_FU_CTRL_VOLUME, ch, 0, 2));
+        EXPECT(!host_audio_set(AUDIO_CTRL_ID_SPK_FUNIT, AUDIO_FU_CTRL_MUTE, ch, 0, 1));
+        EXPECT(!host_audio_set(AUDIO_CTRL_ID_MIC_FUNIT, AUDIO_FU_CTRL_VOLUME, ch, 0, 2));
+        EXPECT(!host_audio_set(AUDIO_CTRL_ID_MIC_FUNIT, AUDIO_FU_CTRL_MUTE, ch, 0, 1));
+    }
 }
 
-KNOWN_MEMORY_BUG(channel_number_is_checked_on_read, "host can read memory past the volume tables")
+TEST(channel_number_is_checked_on_read)
 {
     boot();
-    host_audio_get(AUDIO_CTRL_ID_MIC_FUNIT, AUDIO_FU_CTRL_VOLUME, 255, AUDIO_CS_REQ_CUR);
+    for (int ch = 2; ch < 256; ch++) {
+        EXPECT(!host_audio_get(AUDIO_CTRL_ID_SPK_FUNIT, AUDIO_FU_CTRL_VOLUME, ch, AUDIO_CS_REQ_CUR));
+        EXPECT(!host_audio_get(AUDIO_CTRL_ID_SPK_FUNIT, AUDIO_FU_CTRL_MUTE, ch, AUDIO_CS_REQ_CUR));
+        EXPECT(!host_audio_get(AUDIO_CTRL_ID_MIC_FUNIT, AUDIO_FU_CTRL_VOLUME, ch, AUDIO_CS_REQ_CUR));
+        EXPECT(!host_audio_get(AUDIO_CTRL_ID_MIC_FUNIT, AUDIO_FU_CTRL_MUTE, ch, AUDIO_CS_REQ_CUR));
+    }
 }
 
-KNOWN_BUG(microphone_volume_has_fine_steps, "integer division drops the fraction of a dB")
+TEST(microphone_volume_has_fine_steps)
 {
     boot();
     host_stream(MIC, true);
@@ -238,7 +248,7 @@ KNOWN_BUG(microphone_volume_has_fine_steps, "integer division drops the fraction
     EXPECT_NEAR(mic_sample(0xC000), 16384 * pow(10, -0.5 / 20), 5);
 }
 
-KNOWN_BUG(master_mute_works, "master mute and volume are advertised but ignored")
+TEST(master_mute_works)
 {
     boot();
     start_speaker(16384);
@@ -246,21 +256,27 @@ KNOWN_BUG(master_mute_works, "master mute and volume are advertised but ignored"
     EXPECT_EQ(audio_dac_tick(), MIDDLE);
 }
 
-KNOWN_BUG(absurd_sample_rate_is_refused, "any rate is accepted and sets the interrupt rate")
+TEST(absurd_sample_rate_is_refused)
 {
     boot();
-    host_audio_set(AUDIO_CTRL_ID_SPK_CLOCK, AUDIO_CS_CTRL_SAM_FREQ, 0, 4000000, 4);
+    for (int clock = 0; clock < 2; clock++) {
+        static const int bad[] = { 0, 1, 7999, 48001, 96000, 4000000, -1 };
+        for (int i = 0; i < 7; i++) {
+            EXPECT(!host_audio_set(clock ? AUDIO_CTRL_ID_SPK_CLOCK : AUDIO_CTRL_ID_MIC_CLOCK, AUDIO_CS_CTRL_SAM_FREQ, 0, bad[i], 4));
+        }
+    }
+    EXPECT(CORE_HZ / (TIM3->ARR + 1.0) <= 48100);
     EXPECT(CORE_HZ / (TIM6->ARR + 1.0) <= 48100, "[%g interrupts/s]", CORE_HZ / (TIM6->ARR + 1.0));
 }
 
-KNOWN_BUG(average_buffer_level_starts_at_the_real_level, "average starts 65536 times too low")
+TEST(average_buffer_level_starts_at_the_real_level)
 {
     boot();
     start_speaker(0);
     EXPECT_NEAR(host_reg_read(SETTINGS_REG_INFO_AUDIO10), 480, 5);
 }
 
-KNOWN_BUG(opening_microphone_keeps_the_ptt_tail_timer, "PTT stays on if a stream opens during the tail")
+TEST(opening_microphone_keeps_the_ptt_tail_timer)
 {
     boot();
     settingsRegMap[SETTINGS_REG_AIOC_IOMUX0] = SETTINGS_REG_AIOC_IOMUX0_OUT1SRC_VPTT_MASK;
@@ -273,10 +289,63 @@ KNOWN_BUG(opening_microphone_keeps_the_ptt_tail_timer, "PTT stays on if a stream
     EXPECT(!ptt1());
 }
 
-KNOWN_BUG(ptt_state_is_in_its_documented_register, "written to 0xD0, where it overlaps the mute bits, not 0xC0")
+TEST(ptt_state_is_in_its_documented_register)
 {
     boot();
     host_gpio(4);
     REQUIRE(ptt1());
     EXPECT(host_reg_read(SETTINGS_REG_INFO_AIOC0) & SETTINGS_REG_INFO_AIOC0_PTT1STATE_MASK);
+}
+
+TEST(master_and_channel_volume_combine)
+{
+    boot();
+    start_speaker(16384);
+    host_audio_set(AUDIO_CTRL_ID_SPK_FUNIT, AUDIO_FU_CTRL_VOLUME, 0, -6 * 256, 2);
+    EXPECT_NEAR(audio_dac_tick() - MIDDLE, 16384 * pow(10, -6 / 20.), 2);
+    host_audio_set(AUDIO_CTRL_ID_SPK_FUNIT, AUDIO_FU_CTRL_VOLUME, 1, -6 * 256, 2);
+    EXPECT_NEAR(audio_dac_tick() - MIDDLE, 16384 * pow(10, -12 / 20.), 2);
+    host_stream(MIC, true);
+    host_audio_set(AUDIO_CTRL_ID_MIC_FUNIT, AUDIO_FU_CTRL_VOLUME, 0, -6 * 256, 2);
+    EXPECT_NEAR(mic_sample(0xC000), 16384 * pow(10, -6 / 20.), 2);
+}
+
+TEST(volume_limits)
+{
+    boot();
+    start_speaker(16384);
+    host_audio_set(AUDIO_CTRL_ID_SPK_FUNIT, AUDIO_FU_CTRL_VOLUME, 1, 10 * 256, 2);      /* above the maximum */
+    EXPECT_NEAR(audio_dac_tick() - MIDDLE, 16384, 1);
+    host_audio_set(AUDIO_CTRL_ID_SPK_FUNIT, AUDIO_FU_CTRL_VOLUME, 1, -32768, 2);        /* code for silence */
+    EXPECT_EQ(audio_dac_tick(), MIDDLE);
+}
+
+TEST(output_rests_in_the_middle_after_playback)
+{
+    boot();
+    start_speaker(20000);
+    REQUIRE(audio_dac_tick() > 50000);
+    host_stream(SPEAKER, false);
+    EXPECT_EQ(audio_dac_tick(), MIDDLE);
+}
+
+TEST(squelch_tail_survives_opening_a_stream)
+{
+    boot();
+    host_stream(MIC, true);
+    mic_sample(0x9000);
+    host_hid_poll();
+    host_stream(SPEAKER, true);
+    timeouts_run(5000);
+    EXPECT_EQ(hid_last[0], 0);
+}
+
+TEST(status_bits_do_not_overlap)
+{
+    boot();
+    settingsRegMap[SETTINGS_REG_AIOC_IOMUX0] = SETTINGS_REG_AIOC_IOMUX0_OUT1SRC_VPTT_MASK;
+    start_speaker(20000);
+    for (int i = 0; i < 10; i++) { audio_dac_tick(); }
+    EXPECT_EQ(host_reg_read(SETTINGS_REG_INFO_AIOC0), SETTINGS_REG_INFO_AIOC0_PTT1STATE_MASK | SETTINGS_REG_INFO_AIOC0_VPTTSTATE_MASK);
+    EXPECT_EQ(host_reg_read(SETTINGS_REG_INFO_AUDIO0), 2u << 28);      /* playing, nothing muted */
 }

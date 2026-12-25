@@ -10,6 +10,7 @@ TEST(boots_unkeyed_with_watchdog_running)
     EXPECT(!ptt1() && !ptt2());
     EXPECT(sim_irqs_on());
     EXPECT(usb_started && iwdg_started);
+    EXPECT(clock_guarded);                  /* a dead crystal must not hang it for good */
     EXPECT_EQ(usb_tasks, 50);               /* USB is served on every pass */
     double ms = (iwdg_reload + 1) * iwdg_prescaler / 40.0;
     EXPECT(ms > 100 && ms < 300, "[%g ms]", ms);
@@ -103,4 +104,30 @@ TEST(macos_gets_its_own_feedback_format)
     tud_descriptor_string_cb(0, 0);
     EXPECT(tud_descriptor_configuration_cb(0) != normal);
     EXPECT(tud_audio_feedback_format_correction_cb(0));
+}
+
+TEST(protected_sections_can_be_nested)
+{
+    uint32_t outer = AIOC_EnterCritical();
+    uint32_t inner = AIOC_EnterCritical();
+    AIOC_ExitCritical(inner);
+    EXPECT(!sim_irqs_on());
+    LED_MODE(0, LED_MODE_FASTPULSE);
+    IO_PTTReleaseAll();
+    Settings_InfoUpdate(SETTINGS_REG_INFO_AIOC0, 0, 0);
+    EXPECT(!sim_irqs_on());
+    AIOC_ExitCritical(outer);
+    EXPECT(sim_irqs_on());
+}
+
+TEST(squelch_and_ptt2_share_an_led)
+{
+    boot();
+    host_stream(ITF_NUM_AUDIO_STREAMING_IN, true);
+    audio_adc_sample(0x9000);
+    host_gpio(8);
+    host_gpio(0);
+    EXPECT(LedStates[0]);                   /* squelch is still open */
+    timeouts_run(1000);
+    EXPECT(!LedStates[0]);
 }

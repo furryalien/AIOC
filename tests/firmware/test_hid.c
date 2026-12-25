@@ -84,6 +84,8 @@ TEST(reboot_command_stops_feeding_the_watchdog)
 {
     struct itimerval t = { .it_value.tv_usec = 100000 };
     boot();
+    host_gpio(4);
+    REQUIRE(ptt1());
     signal(SIGALRM, on_alarm);
     if (sigsetjmp(stuck, 1) == 0) {
         setitimer(ITIMER_REAL, &t, NULL);
@@ -91,6 +93,7 @@ TEST(reboot_command_stops_feeding_the_watchdog)
         EXPECT(0, "returned, so the watchdog would never fire");
     }
     EXPECT_EQ(iwdg_refreshes, 0);
+    EXPECT(!ptt1());
 }
 
 TEST(report_descriptor_sizes_match_the_code)
@@ -144,7 +147,7 @@ TEST(every_input_button_routing)
     }
 }
 
-KNOWN_BUG(two_buttons_can_be_held, "each source overwrites the state of the others")
+TEST(two_buttons_can_be_held)
 {
     boot();
     settingsRegMap[SETTINGS_REG_CM108_IOMUX2] = SETTINGS_REG_CM108_IOMUX2_BTN3SRC_IN1_MASK;
@@ -156,7 +159,7 @@ KNOWN_BUG(two_buttons_can_be_held, "each source overwrites the state of the othe
     EXPECT_EQ(hid_last[0], 0x01 | 0x04);
 }
 
-KNOWN_BUG(release_is_reported_after_a_busy_endpoint, "a report is dropped, not retried, while another waits")
+TEST(release_is_reported_after_a_busy_endpoint)
 {
     boot();
     input_pin(2, true);
@@ -167,7 +170,7 @@ KNOWN_BUG(release_is_reported_after_a_busy_endpoint, "a report is dropped, not r
     EXPECT_EQ(hid_last[0], 0);
 }
 
-KNOWN_BUG(ptt_is_released_when_the_pc_sleeps, "USB suspend is ignored, radio stays keyed")
+TEST(ptt_is_released_when_the_pc_sleeps)
 {
     boot();
     host_gpio(4);
@@ -178,11 +181,51 @@ KNOWN_BUG(ptt_is_released_when_the_pc_sleeps, "USB suspend is ignored, radio sta
     EXPECT(!ptt1());
 }
 
-KNOWN_BUG(serial_port_activity_keeps_cm108_ptt, "each PTT source overrides the others")
+TEST(serial_port_activity_keeps_cm108_ptt)
 {
     boot();
     host_gpio(4);
     REQUIRE(ptt1());
     tud_cdc_line_state_cb(0, false, false);
     EXPECT(ptt1());
+}
+
+static void second_edge(void)
+{
+    static bool done;
+    if (done) { return; }
+    done = true;
+    GPIOB->IDR |= GPIO_PIN_7;               /* released again while the press is being handled */
+    EXTI->PR |= GPIO_PIN_7;
+}
+TEST(edge_during_the_interrupt_is_not_lost)
+{
+    boot();
+    sim_on_irq_enable = second_edge;
+    input_pin(2, true);
+    EXPECT(EXTI->PR & GPIO_PIN_7);          /* triggers the interrupt again */
+}
+
+TEST(squelch_does_not_release_a_held_button)
+{
+    boot();
+    input_pin(2, true);
+    host_hid_poll();
+    host_stream(ITF_NUM_AUDIO_STREAMING_IN, true);
+    audio_adc_sample(0x9000);
+    host_hid_poll();
+    EXPECT_EQ(hid_last[0], 0x01 | 0x02);
+    timeouts_run(1000);
+    host_hid_poll();
+    EXPECT_EQ(hid_last[0], 0x01);
+}
+
+TEST(gpio_state_is_forgotten_when_the_computer_sleeps)
+{
+    uint8_t r[4];
+    boot();
+    host_gpio(4);
+    tud_suspend_cb(false);
+    tud_hid_get_report_cb(0, 0, HID_REPORT_TYPE_INPUT, r, 4);
+    EXPECT_EQ(r[1], 0);
 }

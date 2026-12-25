@@ -3,6 +3,7 @@
 #include "fox_hunt.h"
 #include "usb.h"
 #include "usb_descriptors.h"
+#include "usb_hid.h"
 
 #define SPEAKER ITF_NUM_AUDIO_STREAMING_OUT
 #define MIC     ITF_NUM_AUDIO_STREAMING_IN
@@ -64,9 +65,10 @@ TEST(random_use_never_leaves_ptt_on)
         keyed += ptt1();
     }
     REQUIRE(keyed > 1000);                  /* the run did exercise PTT */
+    EXPECT_EQ(usb_calls_from_isr, 0);
 }
 
-KNOWN_BUG(random_use_with_any_routing_never_leaves_ptt_on, "releases are lost during serial data, or when a stream opens in the audio PTT tail")
+TEST(random_use_with_any_routing_never_leaves_ptt_on)
 {
     for (int run = 0; run < 100; run++) {
         host_t h = { 0 };
@@ -90,44 +92,157 @@ KNOWN_BUG(random_use_with_any_routing_never_leaves_ptt_on, "releases are lost du
 
 /* ---- 2: maximum transmit time ---- */
 
-/* The firmware has no limit yet. Longer than normal use, short enough to protect a handheld */
-#define MAX_KEYED_MINUTES 10
 static enum { BY_CM108, BY_SERIAL, BY_AUDIO } keyed_by;
-static bool was_keyed;
+static bool early, late, was_keyed;
+#define PASSES(ms) ((ms) / 100)         /* each main loop pass is 100 ms here */
 
 static void hold_ptt(unsigned pass)
 {
-    if (pass == 1) {
-        if (keyed_by == BY_CM108) { host_gpio(4); }
-        if (keyed_by == BY_SERIAL) { tud_cdc_line_state_cb(0, true, false); }
-        if (keyed_by == BY_AUDIO) {
+    if (keyed_by == BY_CM108) { host_gpio(4); }             /* also when repeated all the time */
+    if (keyed_by == BY_SERIAL) { tud_cdc_line_state_cb(0, true, false); }
+    if (keyed_by == BY_AUDIO) {
+        if (pass == 1) {
             settingsRegMap[SETTINGS_REG_AIOC_IOMUX0] = SETTINGS_REG_AIOC_IOMUX0_OUT1SRC_VPTT_MASK;
             host_stream(SPEAKER, true);
             play(0, 5 * 48);
         }
+        play(20000, 96);
     }
-    if (keyed_by == BY_AUDIO) { play(20000, 96); }
-    for (int i = 0; i < 100; i++) { HAL_IncTick(); }        /* each pass is 100 ms */
-    was_keyed |= ptt1();
+    for (int i = 0; i < 100; i++) { HAL_IncTick(); }
+    if (pass > 2 && pass < PASSES(IO_PTT_MAX_KEYED_MS - 1000)) { early |= !ptt1(); was_keyed |= ptt1(); }
+    if (pass > PASSES(IO_PTT_MAX_KEYED_MS + 1000)) { late |= ptt1(); }
 }
 static void check_limit(int source)
 {
     keyed_by = source;
-    REQUIRE(run_firmware(RCC_CSR_PORRSTF, (MAX_KEYED_MINUTES * 60 + 5) * 10, hold_ptt) == 1);
+    REQUIRE(run_firmware(RCC_CSR_PORRSTF, PASSES(2 * IO_PTT_MAX_KEYED_MS + 60000), hold_ptt) == 1);
     REQUIRE(was_keyed);
-    EXPECT(!ptt1(), "[keyed for more than %d minutes]", MAX_KEYED_MINUTES);
+    EXPECT(!early, "[released before the limit]");
+    EXPECT(!late, "[keyed longer than %lu minutes]", IO_PTT_MAX_KEYED_MS / 60000);
 }
-KNOWN_BUG(cm108_ptt_has_a_time_limit, "a program can key the radio for ever") { check_limit(BY_CM108); }
-KNOWN_BUG(serial_ptt_has_a_time_limit, "a program can key the radio for ever") { check_limit(BY_SERIAL); }
-KNOWN_BUG(audio_ptt_has_a_time_limit, "endless sound keys the radio for ever") { check_limit(BY_AUDIO); }
+TEST(ptt_time_limit_protects_a_handheld)
+{
+    EXPECT(IO_PTT_MAX_KEYED_MS >= 3 * 60000 && IO_PTT_MAX_KEYED_MS <= 10 * 60000);
+}
+TEST(cm108_ptt_has_a_time_limit) { check_limit(BY_CM108); }
+TEST(serial_ptt_has_a_time_limit) { check_limit(BY_SERIAL); }
+TEST(audio_ptt_has_a_time_limit) { check_limit(BY_AUDIO); }
+
+TEST(ptt_works_again_after_the_time_limit)
+{
+    boot();
+    sim_tick_ms = 0xFFFFFFFF - 1000;        /* the clock wraps meanwhile */
+    host_gpio(4 | 8);
+    sim_tick_ms += IO_PTT_MAX_KEYED_MS - 1;
+    IO_Task();
+    EXPECT(ptt1() && ptt2());
+    sim_tick_ms += 1;
+    IO_Task();
+    EXPECT(!ptt1() && !ptt2());
+    tud_cdc_line_state_cb(0, true, false);  /* another program may still transmit */
+    EXPECT(ptt1());
+    tud_cdc_line_state_cb(0, false, false);
+    EXPECT(!ptt1());
+    host_gpio(0);
+    host_gpio(4);
+    IO_Task();
+    EXPECT(ptt1());
+}
+
+TEST(short_transmissions_do_not_add_up)
+{
+    boot();
+    for (int i = 0; i < 20; i++) {
+        host_gpio(4);
+        sim_tick_ms += IO_PTT_MAX_KEYED_MS / 2;
+        IO_Task();
+        EXPECT(ptt1());
+        host_gpio(0);
+    }
+}
+
+/* ---- the computer goes away ---- */
+
+static void (*const gone[])(void);
+static void suspend(void) { tud_suspend_cb(false); }
+static void (*const gone[])(void) = { suspend, tud_umount_cb, host_usb_reset };
+TEST(ptt_is_released_when_the_computer_is_gone)
+{
+    for (int g = 0; g < 3; g++) {
+        for (int src = 0; src < 3; src++) {
+            sim_chip_reset();
+            boot();
+            settingsRegMap[SETTINGS_REG_AIOC_IOMUX0] |= SETTINGS_REG_AIOC_IOMUX0_OUT1SRC_VPTT_MASK;
+            if (src == 0) { host_gpio(4 | 8); }
+            if (src == 1) { tud_cdc_line_state_cb(0, true, false); }
+            if (src == 2) { host_stream(SPEAKER, true); play(20000, 6 * 48); }
+            REQUIRE(ptt1());
+            gone[g]();
+            EXPECT(!ptt1() && !ptt2(), "[event %d, source %d]", g, src);
+            timeouts_run(5000);
+            EXPECT(!ptt1() && !ptt2());
+            host_gpio(4);                   /* and it can transmit again afterwards */
+            EXPECT(ptt1());
+        }
+    }
+}
+
+TEST(ptt_is_released_when_usb_is_not_ready_for_any_reason)
+{
+    boot();
+    host_gpio(4);
+    USB_Task();
+    REQUIRE(ptt1());
+    usb_ready = false;                      /* no callback at all */
+    USB_Task();
+    EXPECT(!ptt1());
+}
+
+TEST(beacon_continues_without_a_computer)
+{
+    Settings_Init();
+    settingsRegMap[SETTINGS_REG_FOXHUNT_CTRL] = 1 | 20 << 8 | 32768u << 16;
+    Settings_Store();
+    boot();
+    FoxHunt_Tick();
+    REQUIRE(ptt1());
+    tud_suspend_cb(false);                  /* a power bank looks like a sleeping computer */
+    usb_ready = false;
+    USB_Task();
+    EXPECT(ptt1());
+}
+
+TEST(changing_ptt_routing_releases_ptt)
+{
+    boot();
+    host_gpio(4);
+    REQUIRE(ptt1());
+    host_reg_write(0x01, SETTINGS_REG_AIOC_IOMUX0, 0);
+    EXPECT(!ptt1());
+    host_reg_write(0x10, 0, 0);
+    host_gpio(4);
+    REQUIRE(ptt1());
+    host_reg_write(0x10, 0, 0);
+    EXPECT(!ptt1());
+}
+
+TEST(any_source_holds_ptt_until_the_last_one_lets_go)
+{
+    boot();
+    host_gpio(4);
+    tud_cdc_line_state_cb(0, true, false);
+    host_gpio(0);
+    EXPECT(ptt1());
+    tud_cdc_line_state_cb(0, false, false);
+    EXPECT(!ptt1());
+}
 
 TEST(longest_beacon_ends_by_itself)
 {
     long samples = 0;
     Settings_Init();
     settingsRegMap[SETTINGS_REG_FOXHUNT_CTRL] = 1 | 20 << 8 | 32768u << 16;
-    for (int i = 0; i < 4; i++) { settingsRegMap[SETTINGS_REG_FOXHUNT_MSG0 + i] = 0x30303030; }
-    settingsRegMap[SETTINGS_REG_FOXHUNT_MSG3] = 0x00303030;     /* fifteen 0s, see message_end_is_respected */
+    for (int i = 0; i < 4; i++) { settingsRegMap[SETTINGS_REG_FOXHUNT_MSG0 + i] = 0x30303030; }    /* sixteen 0s */
     Settings_Store();
     boot();
     FoxHunt_Tick();
@@ -182,7 +297,7 @@ TEST(refused_ptt_is_not_reported_as_on)
     boot();
     host_serial_write("x", 1);
     host_gpio(4);
-    EXPECT_EQ(host_reg_read(SETTINGS_REG_INFO_AUDIO0) & SETTINGS_REG_INFO_AIOC0_PTT1STATE_MASK, 0);
+    EXPECT_EQ(host_reg_read(SETTINGS_REG_INFO_AIOC0) & SETTINGS_REG_INFO_AIOC0_PTT1STATE_MASK, 0);
 }
 
 TEST(serial_output_turns_ptt1_off_with_led_and_status)
@@ -193,7 +308,7 @@ TEST(serial_output_turns_ptt1_off_with_led_and_status)
     host_serial_write("x", 1);
     EXPECT(!ptt1());
     EXPECT(!LedStates[1]);
-    EXPECT_EQ(host_reg_read(SETTINGS_REG_INFO_AUDIO0) & SETTINGS_REG_INFO_AIOC0_PTT1STATE_MASK, 0);
+    EXPECT_EQ(host_reg_read(SETTINGS_REG_INFO_AIOC0) & SETTINGS_REG_INFO_AIOC0_PTT1STATE_MASK, 0);
 }
 
 TEST(ptt2_has_its_own_wire_and_still_works)
@@ -219,7 +334,7 @@ TEST(overlap_protection_follows_its_setting)
     EXPECT(!ptt2());
 }
 
-static void interrupt_keys_ptt(void) { IO_PTTAssert(IO_PTT_MASK_PTT1); }
+static void interrupt_keys_ptt(void) { IO_PTTRequest(IO_PTT_SRC_VPTT, IO_PTT_MASK_PTT1); }
 TEST(ptt_from_an_interrupt_while_serial_output_starts)
 {
     boot();
@@ -318,7 +433,7 @@ TEST(only_the_store_command_writes_flash)
         unsigned erases = flash_erases, programs = flash_programs;
         host_reg_write(ctrl, SETTINGS_REG_AUDIO_TX, ctrl);
         EXPECT(flash_erases - erases == !!(ctrl & 0x80), "[command %02x]", ctrl);
-        EXPECT(flash_programs - programs == (ctrl & 0x80 ? 256 : 0), "[command %02x]", ctrl);
+        EXPECT(flash_programs - programs == (ctrl & 0x80 ? 0xC0 + 1 : 0), "[command %02x]", ctrl);
         EXPECT(flash_locked);
     }
     check_flash_protection_untouched();
@@ -365,8 +480,10 @@ TEST(any_saved_settings_can_be_recovered_from)
     static const uint32_t fill[] = { 0xFFFFFFFF, 0, 0x55555555, 0xAAAAAAAA };
     for (int t = 0; t < 300; t++) {
         for (int i = 0; i < 256; i++) { saved[i] = t < 4 ? fill[t] : rnd(0xFFFFFFFF); }
-        if (t < 4 || t % 4) { saved[SETTINGS_REG_MAGIC] = SETTINGS_REG_MAGIC_DEFAULT; }
-        saved[SETTINGS_REG_FOXHUNT_MSG3] &= 0x00FFFFFF;     /* leave out the bug in message_end_is_respected */
+        if (t < 4 || t % 4) {
+            saved[SETTINGS_REG_MAGIC] = SETTINGS_REG_MAGIC_DEFAULT;
+            saved[SETTINGS_FLASH_CHECKSUM] = Settings_Checksum(saved);
+        }
         check_recoverable(t);
     }
 }
@@ -375,8 +492,10 @@ TEST(update_mode_works_while_transmitting)
 {
     boot();
     host_gpio(4);
+    REQUIRE(ptt1());
     tud_dfu_runtime_reboot_to_dfu_cb();
     EXPECT(wwdg_started);
+    EXPECT(!ptt1());
     sim_chip_reset();                       /* reset releases every pin */
     EXPECT(!ptt1());
     EXPECT_EQ(run_firmware(RCC_CSR_WWDGRSTF, 1, NULL), 2);

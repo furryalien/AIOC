@@ -3,6 +3,9 @@
  * whatever was written last. */
 #include "sim.h"
 #include "settings.h"
+#include "io.h"
+#include "usb_hid.h"
+#include "usb_serial.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,6 +65,14 @@ void sim_irq_enable(void)
         sim_on_irq_enable = hook;
     }
 }
+void (*sim_on_barrier)(void);
+void sim_barrier(void) { if (sim_on_barrier) { sim_on_barrier(); } }
+uint32_t sim_get_primask(void) { return masked; }
+void sim_set_primask(uint32_t primask)
+{
+    if (primask) { masked = true; }
+    else if (masked) { sim_irq_enable(); }
+}
 bool sim_irqs_on(void) { return !masked; }
 void sim_nvic_enable(int n) { nvic_on[n] = true; }
 void sim_nvic_disable(int n) { nvic_on[n] = false; }
@@ -72,15 +83,26 @@ static bool can_run(int n) { return !masked && nvic_on[n]; }
 
 void sim_power_cycle_ram(void) { memset(settingsRegMap, 0, sizeof(settingsRegMap)); }
 
+int in_isr;
+static void run_isr(void (*handler)(void)) { in_isr++; handler(); in_isr--; }
+
 /* ---- GPIO ---- */
 /* PTT1 and the serial output share a wire on K1 cables. Counted whenever both are seen active */
 unsigned line_conflicts;
 static void check_shared_line(void)
 {
     GPIO_TypeDef *g = REAL(GPIO_TypeDef, GPIOA_BASE);
-    bool ptt = (g->ODR | g->BSRR) & ~g->BRR & GPIO_PIN_1;       /* including writes not applied yet */
+    bool ptt = ((g->ODR & ~(g->BSRR >> 16)) | g->BSRR) & ~g->BRR & GPIO_PIN_1;      /* including writes not applied yet */
     bool tx = REAL(USART_TypeDef, USART1_BASE)->CR1 & USART_CR1_TE;
     line_conflicts += ptt && tx;
+}
+
+/* The parts of the main loop that finish what interrupts started */
+void sim_main_loop_work(void)
+{
+    USB_SerialTask();
+    USB_HIDTask();
+    IO_Task();
 }
 
 GPIO_TypeDef *sim_gpio(uintptr_t base)
@@ -117,8 +139,9 @@ void input_pin(int number, bool low)
     GPIOB->IDR = low ? GPIOB->IDR & ~pin : GPIOB->IDR | pin;
     EXTI->PR |= pin;
     if (can_run(EXTI9_5_IRQn)) {
-        EXTI9_5_IRQHandler();
+        run_isr(EXTI9_5_IRQHandler);
     }
+    sim_main_loop_work();
 }
 
 /* ---- UART ---- */
@@ -135,6 +158,38 @@ void USART1_IRQHandler(void);
 static uint8_t radio_queue[4096];
 static size_t radio_len;
 
+static uint8_t sent_queue[8192];
+static size_t sent_len;
+unsigned uart_tx_lost;
+
+static void run_uart_isr(void)
+{
+    bool on = USART1->CR1 & USART_CR1_TE;
+    if (!on) { USART1->ISR |= USART_ISR_TXE; }      /* always empty while off, like the chip after reset */
+    USART1->TDR = 0xFFFF;
+    run_isr(USART1_IRQHandler);
+    if (USART1->TDR != 0xFFFF) {
+        if (!on) { uart_tx_lost++; }
+        else if (sent_len < sizeof(sent_queue)) { sent_queue[sent_len++] = USART1->TDR; }
+    }
+}
+
+bool uart_rx_interrupt(uint8_t byte)
+{
+    if (!can_run(USART1_IRQn) || !(USART1->CR1 & USART_CR1_RXNEIE)) { return false; }
+    USART1->RDR = byte;
+    USART1->ISR |= USART_ISR_RXNE;
+    run_uart_isr();
+    USART1->ISR &= ~USART_ISR_RXNE;
+    return USART1->CR1 & USART_CR1_RXNEIE;
+}
+
+void uart_tx_interrupt(void)
+{
+    USART1->ISR |= USART_ISR_TXE | USART_ISR_TC;
+    if (can_run(USART1_IRQn)) { run_uart_isr(); }
+}
+
 /* Like the chip, the receiver holds one byte. Bytes wait in radio_queue here instead of being
  * overrun, so a paused receiver can be told apart from lost data. */
 static void uart_pump_rx(void)
@@ -142,10 +197,13 @@ static void uart_pump_rx(void)
     while (radio_len && can_run(USART1_IRQn) && (USART1->CR1 & USART_CR1_RXNEIE)) {
         USART1->RDR = radio_queue[0];
         USART1->ISR |= USART_ISR_RXNE;
-        USART1_IRQHandler();
-        if (!(USART1->CR1 & USART_CR1_RXNEIE)) {
-            return;                     /* firmware paused the receiver, byte stays */
+        run_uart_isr();
+        bool paused = !(USART1->CR1 & USART_CR1_RXNEIE);
+        sim_main_loop_work();
+        if (paused && !(USART1->CR1 & USART_CR1_RXNEIE)) {
+            return;                     /* no space at all, byte stays */
         }
+        if (paused) { continue; }       /* the byte is still there and triggers again */
         USART1->ISR &= ~USART_ISR_RXNE;
         memmove(radio_queue, radio_queue + 1, --radio_len);
     }
@@ -158,13 +216,13 @@ void uart_radio_sends(const uint8_t *data, size_t len)
     uart_pump_rx();
     if (can_run(USART1_IRQn)) {         /* line goes idle: receiver timeout */
         USART1->ISR |= USART_ISR_RTOF;
-        USART1_IRQHandler();
+        run_uart_isr();
     }
+    sim_main_loop_work();
 }
 
 size_t uart_radio_receives(uint8_t *out, size_t max)
 {
-    size_t n = 0;
     USART1->ISR |= USART_ISR_TXE;
     for (int guard = 0; guard < 10000; guard++) {
         uint32_t want = USART1->CR1, isr = USART1->ISR;
@@ -172,15 +230,13 @@ size_t uart_radio_receives(uint8_t *out, size_t max)
         if (!irq || !can_run(USART1_IRQn)) {
             break;
         }
-        USART1->TDR = 0xFFFF;
-        USART1_IRQHandler();
-        if (USART1->TDR != 0xFFFF) {
-            if (n < max && (USART1->CR1 & USART_CR1_TE)) {
-                out[n++] = USART1->TDR;
-            }
-        }
+        run_uart_isr();
         USART1->ISR |= USART_ISR_TXE | USART_ISR_TC;    /* byte has left the shifter */
+        sim_main_loop_work();
     }
+    size_t n = sent_len < max ? sent_len : max;
+    memcpy(out, sent_queue, n);
+    sent_len = 0;
     return n;
 }
 
@@ -208,8 +264,8 @@ void TIM16_IRQHandler(void);
 void TIM17_IRQHandler(void);
 static void timeout_irqs(void)
 {
-    if ((TIM16->SR & TIM16->DIER) && can_run(TIM16_IRQn)) { TIM16_IRQHandler(); }
-    if ((TIM17->SR & TIM17->DIER) && can_run(TIM17_IRQn)) { TIM17_IRQHandler(); }
+    if ((TIM16->SR & TIM16->DIER) && can_run(TIM16_IRQn)) { run_isr(TIM16_IRQHandler); }
+    if ((TIM17->SR & TIM17->DIER) && can_run(TIM17_IRQn)) { run_isr(TIM17_IRQHandler); }
 }
 
 static void timeout_advance(uintptr_t base, unsigned ticks)
@@ -231,6 +287,7 @@ void timeouts_run(unsigned ms)
         timeout_advance(TIM16_BASE, 16);    /* the firmware sets both to 16 kHz */
         timeout_advance(TIM17_BASE, 16);
         timeout_irqs();
+        sim_main_loop_work();
     }
 }
 
@@ -239,7 +296,7 @@ uint16_t audio_dac_tick(void)
 {
     if (can_run(TIM6_DAC1_IRQn)) {
         TIM6->DMAR = TIM_SR_UIF;
-        TIM6_DAC_IRQHandler();
+        run_isr(TIM6_DAC_IRQHandler);
     }
     timeout_irqs();
     return DAC1->DHR12L1;
@@ -250,7 +307,7 @@ uint16_t foxhunt_tick(void)
 {
     if (can_run(TIM15_IRQn) && (TIM15->CR1 & TIM_CR1_CEN) && (TIM15->DIER & TIM_DIER_UIE)) {
         TIM15->DMAR = TIM_SR_UIF;
-        TIM15_IRQHandler();
+        run_isr(TIM15_IRQHandler);
     }
     return DAC1->DHR12L1;
 }
@@ -280,9 +337,10 @@ void audio_adc_sample(uint16_t raw)
     if ((a->CR & ADC_CR_ADSTART) && can_run(ADC1_2_IRQn)) {
         a->DR = raw;
         a->ISR |= ADC_ISR_EOS;
-        ADC1_2_IRQHandler();
+        run_isr(ADC1_2_IRQHandler);
     }
     timeout_irqs();
+    sim_main_loop_work();
 }
 
 /* ---- rest of the core ---- */
@@ -296,15 +354,18 @@ uint32_t sim_itm_send(uint32_t ch) { return ch; }
 
 /* ---- HAL ---- */
 uint32_t sim_tick_ms;
+bool iwdg_started;
 HAL_StatusTypeDef HAL_Init(void) { return HAL_OK; }
 void HAL_IncTick(void) { sim_tick_ms++; }
 uint32_t HAL_GetTick(void) { return sim_tick_ms; }
 uint32_t HAL_RCC_GetHCLKFreq(void) { return CORE_HZ; }
 uint32_t HAL_RCC_GetPCLK1Freq(void) { return CORE_HZ / 2; }
 uint32_t HAL_RCC_GetPCLK2Freq(void) { return CORE_HZ; }
+uint32_t HAL_RCC_GetSysClockFreq(void) { return CORE_HZ; }
 uint32_t HAL_RCCEx_GetPeriphCLKFreq(uint32_t clk) { (void) clk; return CORE_HZ; }
 HAL_StatusTypeDef HAL_RCCEx_PeriphCLKConfig(RCC_PeriphCLKInitTypeDef *c) { (void) c; return HAL_OK; }
-HAL_StatusTypeDef HAL_RCC_OscConfig(RCC_OscInitTypeDef *c) { (void) c; return HAL_OK; }
+bool clock_guarded;
+HAL_StatusTypeDef HAL_RCC_OscConfig(RCC_OscInitTypeDef *c) { (void) c; clock_guarded = iwdg_started; return HAL_OK; }
 HAL_StatusTypeDef HAL_RCC_ClockConfig(RCC_ClkInitTypeDef *c, uint32_t l) { (void) c; (void) l; return HAL_OK; }
 void HAL_RCC_MCOConfig(uint32_t a, uint32_t b, uint32_t c) { (void) a; (void) b; (void) c; }
 
@@ -324,7 +385,7 @@ void HAL_GPIO_Init(GPIO_TypeDef *port, GPIO_InitTypeDef *init)
     }
 }
 
-bool iwdg_started, wwdg_started;
+bool wwdg_started;
 unsigned iwdg_refreshes, iwdg_reload, iwdg_prescaler, wwdg_counter;
 HAL_StatusTypeDef HAL_IWDG_Init(IWDG_HandleTypeDef *h)
 {
