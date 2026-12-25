@@ -10,6 +10,12 @@
 #define USB_HID_BUTTON_RECMUTE  0x08
 
 void USB_HIDInit(void);
-bool USB_HIDSendButtonState(uint8_t inputsMask);
+void USB_HIDTask(void);
+
+/* Forgets the GPIO state set by the host. To be called when the host is gone or (re-)enumerates. */
+void USB_HIDReset(void);
+
+/* Updates the buttons from the states of all inputs (IO_INPUT_x). Can be called from interrupts. */
+void USB_HIDUpdateButtons(uint32_t inputs);
 
 #endif /* USB_HID_H_ */

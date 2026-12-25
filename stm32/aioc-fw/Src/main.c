@@ -5,7 +5,7 @@
 #include "usb.h"
 #include "fox_hunt.h"
 #include <assert.h>
-#include <io.h>
+#include "io.h"
 #include <stdio.h>
 
 // from ST application note AN2606
@@ -178,6 +178,19 @@ void _kill(void)
 int main(void)
 {
     SystemReset();
+
+    /* Enable independent watchdog to reset on lockup. Start it first, so that it also covers the initialization,
+     * e.g. when the crystal does not start. */
+    IWDG_HandleTypeDef IWDGHandle = {
+        .Instance = IWDG,
+        .Init = {
+            .Prescaler = IWDG_PRESCALER_8,
+            .Reload = 0x02FF,
+            .Window = 0x0FFF
+        }
+    };
+    HAL_IWDG_Init(&IWDGHandle);
+
     SystemClock_Config();
 
     Settings_Init();
@@ -192,19 +205,9 @@ int main(void)
 
     FoxHunt_Init();
 
-    /* Enable indepedent watchdog to reset on lockup*/
-    IWDG_HandleTypeDef IWDGHandle = {
-        .Instance = IWDG,
-        .Init = {
-            .Prescaler = IWDG_PRESCALER_8,
-            .Reload = 0x02FF,
-            .Window = 0x0FFF
-        }
-    };
-    HAL_IWDG_Init(&IWDGHandle);
-
     while (1) {
         USB_Task();
+        IO_Task();
 
         static uint32_t lastTick = 0;
         uint32_t nowTick = HAL_GetTick();
@@ -215,18 +218,6 @@ int main(void)
             /* 1 second timebase */
             FoxHunt_Tick();
 
-
-            usb_audio_fbstats_t fb;
-            USB_AudioGetSpeakerFeedbackStats(&fb);
-
-            usb_audio_bufstats_t buf;
-            USB_AudioGetSpeakerBufferStats(&buf);
-
-#if 0
-            printf("buf: (%d/%d/%d) fb: (%06lX/%06lX/%06lX)\n",
-                    buf.bufLevelMin, buf.bufLevelMax, buf.bufLevelAvg,
-                    fb.feedbackMin, fb.feedbackMax, fb.feedbackAvg);
-#endif
         }
 
         HAL_IWDG_Refresh(&IWDGHandle);

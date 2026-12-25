@@ -1,3 +1,6 @@
+#ifndef MORSE_H_
+#define MORSE_H_
+
 #include <stdint.h>
 
 /* Length of 1 morse unit (dit) in seconds at 1 WPM */
@@ -18,4 +21,8 @@
 #define MORSE_LETTER_GAP 3
 #define MORSE_WORD_GAP 7
 
-uint16_t Morse_GenerateTimings(char * messageBuffer, uint8_t messageBufferSize, uint8_t * timingsLUT, uint16_t timingsLUTSize);
+/* Converts the message to durations in morse units: silence, tone, silence, tone, ...
+ * Starts with silence and ends with a tone. Unsupported characters are left out. */
+uint16_t Morse_GenerateTimings(const char * messageBuffer, uint8_t messageBufferSize, uint8_t * timingsLUT, uint16_t timingsLUTSize);
+
+#endif /* MORSE_H_ */

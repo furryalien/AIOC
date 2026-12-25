@@ -1,4 +1,4 @@
-#include <io.h>
+#include "io.h"
 #include "usb_hid.h"
 #include "tusb.h"
 #include "settings.h"
@@ -7,13 +7,13 @@
 #define USB_HID_INOUT_REPORT_LEN  4
 #define USB_HID_FEATURE_REPORT_LEN 6
 
-static uint8_t buttonState = 0x00;
+static volatile uint8_t buttonState = 0x00;
+static volatile bool reportPending = false; /* tinyusb must not be called from interrupts, USB_HIDTask sends it */
 static uint8_t gpioState = 0x00;
-static uint8_t currentAddress = 0x0000;
+static uint8_t currentAddress = 0x00;
 
 static void MakeReport(uint8_t * buffer)
 {
-    /* TODO: Read the actual states of the GPIO input hardware pins. */
     buffer[0] = buttonState & 0x0F;
     buffer[1] = gpioState;
     buffer[2] = 0x00;
@@ -26,45 +26,6 @@ static bool SendReport(void)
     MakeReport(reportBuffer);
 
     return tud_hid_report(0, reportBuffer, sizeof(reportBuffer));
-}
-
-static void ControlPTT(uint8_t gpio)
-{
-    uint8_t pttMask = IO_PTT_MASK_NONE;
-
-    if (settingsRegMap[SETTINGS_REG_AIOC_IOMUX0] & SETTINGS_REG_AIOC_IOMUX0_OUT1SRC_CM108GPIO1_MASK) {
-        pttMask |= gpio & 0x01 ? IO_PTT_MASK_PTT1 : 0;
-    }
-
-    if (settingsRegMap[SETTINGS_REG_AIOC_IOMUX0] & SETTINGS_REG_AIOC_IOMUX0_OUT1SRC_CM108GPIO2_MASK) {
-        pttMask |= gpio & 0x02 ? IO_PTT_MASK_PTT1 : 0;
-    }
-
-    if (settingsRegMap[SETTINGS_REG_AIOC_IOMUX0] & SETTINGS_REG_AIOC_IOMUX0_OUT1SRC_CM108GPIO3_MASK) {
-        pttMask |= gpio & 0x04 ? IO_PTT_MASK_PTT1 : 0;
-    }
-
-    if (settingsRegMap[SETTINGS_REG_AIOC_IOMUX0] & SETTINGS_REG_AIOC_IOMUX0_OUT1SRC_CM108GPIO4_MASK) {
-        pttMask |= gpio & 0x08 ? IO_PTT_MASK_PTT1 : 0;
-    }
-
-    if (settingsRegMap[SETTINGS_REG_AIOC_IOMUX1] & SETTINGS_REG_AIOC_IOMUX1_OUT2SRC_CM108GPIO1_MASK) {
-        pttMask |= gpio & 0x01 ? IO_PTT_MASK_PTT2 : 0;
-    }
-
-    if (settingsRegMap[SETTINGS_REG_AIOC_IOMUX1] & SETTINGS_REG_AIOC_IOMUX1_OUT2SRC_CM108GPIO2_MASK) {
-        pttMask |= gpio & 0x02 ? IO_PTT_MASK_PTT2 : 0;
-    }
-
-    if (settingsRegMap[SETTINGS_REG_AIOC_IOMUX1] & SETTINGS_REG_AIOC_IOMUX1_OUT2SRC_CM108GPIO3_MASK) {
-        pttMask |= gpio & 0x04 ? IO_PTT_MASK_PTT2 : 0;
-    }
-
-    if (settingsRegMap[SETTINGS_REG_AIOC_IOMUX1] & SETTINGS_REG_AIOC_IOMUX1_OUT2SRC_CM108GPIO4_MASK) {
-        pttMask |= gpio & 0x08 ? IO_PTT_MASK_PTT2 : 0;
-    }
-
-    IO_PTTControl(pttMask);
 }
 
 // Invoked when received GET_REPORT control request
@@ -86,7 +47,7 @@ uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t
 
         case HID_REPORT_TYPE_FEATURE:
             TU_ASSERT(reqlen >= USB_HID_FEATURE_REPORT_LEN, 0);
-            uint32_t data;
+            uint32_t data = 0;
             Settings_RegRead(currentAddress, &data);
 
             buffer[0] = 0x00;
@@ -120,7 +81,9 @@ void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t rep
             if ((buffer[0] & 0xC0) == 0) {
                 uint8_t gpioChange = gpioState ^ buffer[1];
                 gpioState = buffer[1];
-                ControlPTT(gpioState);
+
+                /* GPIO1..4 are the lowest OUT1SRC bits */
+                IO_PTTRequest(IO_PTT_SRC_CM108, IO_PTTRoute(gpioState & 0x0F));
 
                 /* The CM108 sends an input report via the HID interrupt endpoint to the host,
                  * whenever something changes (e.g. GPIO). Currently, this is only the case, whenever
@@ -132,7 +95,7 @@ void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t rep
                  * interrupt pipe.
                  */
                 if (gpioChange) {
-                    SendReport();
+                    reportPending = true;
                 }
             }
             break;
@@ -161,12 +124,19 @@ void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t rep
                 Settings_RegWrite(address, data);
             }
 
+            if ( (ctrlWord & (0x10UL | 0x40UL)) ||
+                    ((ctrlWord & 0x01UL) && ((address == SETTINGS_REG_AIOC_IOMUX0) || (address == SETTINGS_REG_AIOC_IOMUX1))) ) {
+                /* PTT sources may have changed, requests made with the previous ones are void */
+                IO_PTTReleaseHost();
+            }
+
             if (ctrlWord & 0x80UL) {
                 Settings_Store();
             }
 
             if (ctrlWord & 0x20UL) {
                 /* Reboot */
+                IO_PTTReleaseAll();
                 while(1) {
                     /* Let IWDG expire for rebooting */
                 }
@@ -183,13 +153,39 @@ void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t rep
 
 void USB_HIDInit(void)
 {
-
-
+    buttonState = 0x00;
+    reportPending = false;
+    USB_HIDReset();
 }
 
-bool USB_HIDSendButtonState(uint8_t buttonMask)
+void USB_HIDReset(void)
 {
-    buttonState = buttonMask;
+    gpioState = 0x00;
+}
 
-    return SendReport();
+void USB_HIDTask(void)
+{
+    /* While the previous report still waits for the host, keep the request. The states are read when sending, so
+     * the host always gets to know the latest ones. */
+    if (reportPending && tud_hid_ready()) {
+        reportPending = false;
+
+        if (!SendReport()) {
+            reportPending = true;
+        }
+    }
+}
+
+void USB_HIDUpdateButtons(uint32_t inputs)
+{
+    uint8_t state =
+            (settingsRegMap[SETTINGS_REG_CM108_IOMUX0] & inputs ? USB_HID_BUTTON_VOLUP : 0) |
+            (settingsRegMap[SETTINGS_REG_CM108_IOMUX1] & inputs ? USB_HID_BUTTON_VOLDN : 0) |
+            (settingsRegMap[SETTINGS_REG_CM108_IOMUX2] & inputs ? USB_HID_BUTTON_PLAYMUTE : 0) |
+            (settingsRegMap[SETTINGS_REG_CM108_IOMUX3] & inputs ? USB_HID_BUTTON_RECMUTE : 0);
+
+    if (state != buttonState) {
+        buttonState = state;
+        reportPending = true;
+    }
 }
