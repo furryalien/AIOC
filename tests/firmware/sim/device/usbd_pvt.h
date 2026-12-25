@@ -1,0 +1,1 @@
+/* Nothing from the private tinyusb header is used by code that is built */
