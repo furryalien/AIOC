@@ -6,6 +6,7 @@
 #include "aioc.h"
 #include "led.h"
 #include "settings.h"
+#include "usb_serial.h"
 
 #define IO_PTT_MASK_NONE        0x00
 #define IO_PTT_MASK_PTT1        0x01
@@ -22,12 +23,31 @@
 #define IO_IN_PIN_2_EXTI_PR     EXTI_PR_PR7
 #define IO_IN_IRQN              EXTI9_5_IRQn
 
+static inline uint32_t IO_PTTPins(uint8_t pttMask)
+{
+    return (pttMask & IO_PTT_MASK_PTT1 ? IO_OUT_PIN_1 : 0) |
+           (pttMask & IO_PTT_MASK_PTT2 ? IO_OUT_PIN_2 : 0);
+}
+
+/* PTTs that must stay off while the UART transmitter is on, since they might share a signal with the UART lines */
+static inline uint8_t IO_PTTTxForceMask(void)
+{
+    return (settingsRegMap[SETTINGS_REG_SERIAL_CTRL] & SETTINGS_REG_SERIAL_CTRL_TXFRCPTT_MASK) >> SETTINGS_REG_SERIAL_CTRL_TXFRCPTT_OFFS;
+}
+
 static inline void IO_PTTAssert(uint8_t pttMask)
 {
     __disable_irq();
 
+    if (USB_SERIAL_UART->CR1 & USART_CR1_TE) {
+        /* Serial data is being sent. Drop the request for those PTTs, it is not made up for later */
+        pttMask &= ~IO_PTTTxForceMask();
+    }
+
+    /* Set all pins right after the check, because LED_SET enables interrupts again */
+    IO_OUT_GPIO->BSRR = IO_PTTPins(pttMask);
+
     if (pttMask & IO_PTT_MASK_PTT1) {
-        IO_OUT_GPIO->BSRR = IO_OUT_PIN_1;
         LED_SET(1, 1);
 
         /* Update debug register */
@@ -35,7 +55,6 @@ static inline void IO_PTTAssert(uint8_t pttMask)
     }
 
     if (pttMask & IO_PTT_MASK_PTT2) {
-        IO_OUT_GPIO->BSRR = IO_OUT_PIN_2;
         LED_SET(0, 1);
 
         /* Update debug register */

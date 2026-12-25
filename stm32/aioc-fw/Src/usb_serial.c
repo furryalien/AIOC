@@ -89,19 +89,20 @@ void tud_cdc_rx_cb(uint8_t itf)
 {
     TU_ASSERT(itf == 0, /**/);
 
-    uint8_t pttStatus = IO_PTTStatus();
-    uint8_t pttTxForceMask = (settingsRegMap[SETTINGS_REG_SERIAL_CTRL] & SETTINGS_REG_SERIAL_CTRL_TXFRCPTT_MASK) >> SETTINGS_REG_SERIAL_CTRL_TXFRCPTT_OFFS;
-
-    if (pttStatus & pttTxForceMask) {
-        /* Make sure the selected PTTs are disabled, since they might share a signal with the UART lines */
-        IO_PTTControl(pttStatus & ~pttTxForceMask);
-    }
+    __disable_irq();
+    /* Make sure the selected PTTs are disabled, since they might share a signal with the UART lines.
+     * No interrupt may assert them again before the transmitter is on. From then on, IO_PTTAssert refuses to. */
+    uint8_t pttRelease = IO_PTTStatus() & IO_PTTTxForceMask();
+    IO_OUT_GPIO->BRR = IO_PTTPins(pttRelease);
 
     /* This enables the transmitter and the TX-empty interrupt, which handles writing UART data */
-    __disable_irq();
     USB_SERIAL_UART->CR1 |= USART_CR1_TE | USART_CR1_TXEIE | USART_CR1_TCIE;
     __enable_irq();
 
+    if (pttRelease) {
+        /* Update LEDs and debug register */
+        IO_PTTDeassert(pttRelease);
+    }
 }
 
 // Invoked when space becomes available in TX buffer
