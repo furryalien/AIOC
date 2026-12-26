@@ -2,6 +2,7 @@
 #define LED_H_
 
 #include "stm32f3xx_hal.h"
+#include "aioc.h"
 
 #define LED_TIMER       TIM4
 #define LED_TIMER_IRQ   TIM4_IRQHandler
@@ -28,8 +29,7 @@ typedef enum {
 extern uint8_t LedStates[2];
 extern uint8_t LedModes[2];
 
-#define LED_SET(i, onOff) { __disable_irq(); LedStates[i] = !!(onOff); __enable_irq(); }
-#define LED_MODE(i, mode) { __disable_irq(); LedModes[i] = (mode); __enable_irq(); }
+#define LED_MODE(i, mode) { uint32_t primask_ = AIOC_EnterCritical(); LedModes[i] = (mode); AIOC_ExitCritical(primask_); }
 
 void LED_Init(void);
 

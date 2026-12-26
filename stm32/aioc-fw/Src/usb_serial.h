@@ -13,14 +13,10 @@
 #define USB_SERIAL_UART_PIN_TX      GPIO_PIN_9
 #define USB_SERIAL_UART_PIN_RX      GPIO_PIN_10
 
-#define USB_SERIAL_LINESTATE_DCD    0x01
-#define USB_SERIAL_LINESTATE_DSR    0x02
-#define USB_SERIAL_LINESTATE_BREAK  0x04
-#define USB_SERIAL_LINESTATE_RI     0x08
-
 void USB_SerialInit(void);
 void USB_SerialTask(void);
 
-bool USB_SerialSendLineState(uint8_t lineState);
+/* Drops buffered data and resumes reception. To be called when the host (re-)enumerates. */
+void USB_SerialReset(void);
 
 #endif /* USB_SERIAL_H_ */

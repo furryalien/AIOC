@@ -9,6 +9,11 @@
 
 #define SETTINGS_REGMAP_SIZE     256
 #define SETTINGS_REGMAP_READONLYADDR 0xC0
+#define SETTINGS_FLASH_CHECKSUM  0xFF /* Position of the checksum in flash. Status registers are not stored. */
+
+/* Limits of the TIMEOUT fields (12.4 format, i.e. 1 ms to 4 s) */
+#define SETTINGS_TIMEOUT_MIN     16
+#define SETTINGS_TIMEOUT_MAX     65535
 
 extern uint32_t settingsRegMap[SETTINGS_REGMAP_SIZE];
 
@@ -48,6 +53,7 @@ extern uint32_t settingsRegMap[SETTINGS_REGMAP_SIZE];
 #define SETTINGS_REG_AIOC_IOMUX0_OUT1SRC_SERIALDTRNRTS_MASK 0x00000400UL
 #define SETTINGS_REG_AIOC_IOMUX0_OUT1SRC_SERIALNDTRRTS_MASK 0x00000800UL
 #define SETTINGS_REG_AIOC_IOMUX0_OUT1SRC_VPTT_MASK          0x00001000UL
+#define SETTINGS_REG_AIOC_IOMUX0_OUT1SRC_VALID_MASK         0x00001F0FUL
 
 /* AIOC IOMUX1 register */
 #define SETTINGS_REG_AIOC_IOMUX1                            0x25
@@ -133,11 +139,12 @@ extern uint32_t settingsRegMap[SETTINGS_REGMAP_SIZE];
 #define SETTINGS_REG_SERIAL_CTRL_RXIGNPTT_PTT1_MASK         0x00010000UL
 #define SETTINGS_REG_SERIAL_CTRL_RXIGNPTT_PTT2_MASK         0x00020000UL
 
+/* NOTE: The SERIAL_IOMUXx registers are reserved. Signalling DCD, DSR, RI and BREAK to the host is not implemented. */
 /* Serial (CDC) IOMUX0 register */
 #define SETTINGS_REG_SERIAL_IOMUX0                          0x64
 #define SETTINGS_REG_SERIAL_IOMUX0_DEFAULT                  (SETTINGS_REG_SERIAL_IOMUX0_DCDSRC_DFLT)
 /* DCDSRC: DCD (Data Carrier Detect) signal source */
-#define SETTINGS_REG_SERIAL_IOMUX0_DCDSRC_DFLT              (SETTINGS_REG_SERIAL_IOMUX0_DCDSRC_VCOS_MASK)
+#define SETTINGS_REG_SERIAL_IOMUX0_DCDSRC_DFLT              (SETTINGS_REG_SERIAL_IOMUX0_DCDSRC_NONE_MASK)
 #define SETTINGS_REG_SERIAL_IOMUX0_DCDSRC_OFFS              SETTINGS_REG_CM108_IOMUX0_BTN1SRC_OFFS
 #define SETTINGS_REG_SERIAL_IOMUX0_DCDSRC_MASK              SETTINGS_REG_CM108_IOMUX0_BTN1SRC_MASK
 #define SETTINGS_REG_SERIAL_IOMUX0_DCDSRC_NONE_MASK         SETTINGS_REG_CM108_IOMUX0_BTN1SRC_NONE_MASK
@@ -303,6 +310,9 @@ extern uint32_t settingsRegMap[SETTINGS_REGMAP_SIZE];
 /* Various digital signal states */
 #define SETTINGS_REG_INFO_AIOC0_PTT1STATE_MASK              0x00010000UL
 #define SETTINGS_REG_INFO_AIOC0_PTT2STATE_MASK              0x00020000UL
+/* Virtual PTT and COS states */
+#define SETTINGS_REG_INFO_AIOC0_VPTTSTATE_MASK              0x01000000UL
+#define SETTINGS_REG_INFO_AIOC0_VCOSSTATE_MASK              0x10000000UL
 
 /* UAC audio debug register 0 */
 #define SETTINGS_REG_INFO_AUDIO0                            0xD0
@@ -312,9 +322,6 @@ extern uint32_t settingsRegMap[SETTINGS_REGMAP_SIZE];
 #define SETTINGS_REG_INFO_AUDIO0_RECMUTE1_MASK              0x00020000UL
 #define SETTINGS_REG_INFO_AUDIO0_PLAYMUTE0_MASK             0x00100000UL
 #define SETTINGS_REG_INFO_AUDIO0_PLAYMUTE1_MASK             0x00200000UL
-/* Virtual PTT and COS states */
-#define SETTINGS_REG_INFO_AIOC0_VPTTSTATE_MASK              0x01000000UL
-#define SETTINGS_REG_INFO_AIOC0_VCOSSTATE_MASK              0x10000000UL
 
 /* Playback and recording state */
 #define SETTINGS_REG_INFO_AUDIO0_RECSTATE_OFFS              24
@@ -425,7 +432,10 @@ extern uint32_t settingsRegMap[SETTINGS_REGMAP_SIZE];
 #define SETTINGS_REG_INFO_AUDIO15_PLAYFBMAX_MASK            0xFFFFFFFFUL
 
 
-void Settings_Init();
+void Settings_Init(void);
+/* Changes bits of a status register. Can be called from interrupts. */
+void Settings_InfoUpdate(uint8_t address, uint32_t clearMask, uint32_t setMask);
+uint32_t Settings_Checksum(const uint32_t * registers);
 uint8_t Settings_RegWrite(uint8_t address, uint32_t data);
 uint8_t Settings_RegRead(uint8_t address, uint32_t * data);
 void Settings_Store(void);

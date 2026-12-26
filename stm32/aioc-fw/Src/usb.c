@@ -5,6 +5,7 @@
 #include "usb_serial.h"
 #include "usb_audio.h"
 #include "usb_hid.h"
+#include "io.h"
 
 // FIXME: Do all three need to be handled, or just the LP one?
 // USB high-priority interrupt (Channel 74): Triggered only by a correct
@@ -33,20 +34,26 @@ void USBWakeUp_RMP_IRQHandler(void)
 // Invoked when device is mounted (configured)
 void tud_mount_cb(void)
 {
-
+    /* Also happens after a bus reset, when the host has forgotten about its previous requests */
+    IO_PTTReleaseHost();
+    USB_HIDReset();
+    USB_SerialReset();
 }
 
 // Invoked when device is unmounted
 void tud_umount_cb(void)
 {
-
+    IO_PTTReleaseHost();
+    USB_HIDReset();
 }
 
 // Invoked when usb bus is suspended
 // Within 7ms, device must draw an average of current less than 2.5 mA from bus
 void tud_suspend_cb(bool remote_wakeup_en)
 {
-
+    /* The host is asleep, crashed or disconnected. Don't leave the radio transmitting. */
+    IO_PTTReleaseHost();
+    USB_HIDReset();
 }
 
 // Invoked when usb bus is resumed
@@ -120,7 +127,15 @@ void USB_Init(void)
 
 void USB_Task(void)
 {
-    USB_SerialTask();
     tud_task();
+
+    if (!tud_ready()) {
+        /* Not configured or suspended. The callbacks above don't cover every way to get here, e.g. a bus reset
+         * that is not followed by a new configuration. */
+        IO_PTTReleaseHost();
+    }
+
+    USB_SerialTask();
+    USB_HIDTask();
 }
 

@@ -144,6 +144,8 @@ The soundcard interface of the AIOC gives access to the audio data channels. It 
   - 11025 Hz (has approx. 90 ppm of frequency error)
   - 8000 Hz
 
+__Note__ To protect the radio, PTT is released after 10 minutes of continuous transmission, and when the computer goes to sleep or USB is disconnected. PTT requests are ignored while serial data is being sent to the radio. In all these cases, PTT has to be switched off and on again to continue.
+
 Since firmware version 1.2.0, a CM108 style PTT interface is available for public testing. This interface works in parallel to the COM-port PTT.
 Direwolf on Linux is confirmed working, please report any issues. Note that currently, Direwolf reports some warnings when using the CM108 PTT interface on the AIOC. 
 While they are annoying, they are safe to ignore and require changes in the upstream direwolf sourcecode. See https://github.com/wb2osz/direwolf/issues/448 for more details.
